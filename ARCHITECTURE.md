@@ -1,8 +1,7 @@
 # Architecture
 
 Ebira indexes JSONL records into a compact corpus and retains byte locations for
-source retrieval. All commands run locally; `ask` also calls the Anthropic API
-(see [Ask](#ask)).
+source retrieval. Indexing, search, and session recovery run locally.
 
 ## Modules
 
@@ -24,18 +23,10 @@ source retrieval. All commands run locally; `ask` also calls the Anthropic API
 | `context_text.rs` | Readable original records, using the corpus's sender and native-answer classification |
 | `resume.rs` | Current-turn recovery and the brief recovery view |
 | `said.rs` | The person's own messages, by session, project, agent, or topic |
-| `turns.rs` | The agent's words around the person's messages, for `said --context` and `ask` |
+| `turns.rs` | The agent's words around the person's messages, for `said --context` |
 | `sessions.rs` | The conversations: each session's span, places, counts, and first and last messages |
 | `follow.rs` | Waiting for the next message in another agent's transcript, by sender |
 | `commits.rs` | Commit-name extraction and Git resolution |
-| `ask.rs` | `ask`: search strings, screening, the reading, the reversal check, and the answer |
-| `ask/records.rs` | The records `ask` reads, through `said`, `search`, and the corpus |
-| `ask/api.rs` | The Messages API or the Chat Completions API through curl, and the price of a call |
-| `ask/keys.rs` | Where the keys and the saved settings are read and written |
-| `ask/prompts.rs` | What each model is asked, and the shape of its reply |
-| `ask/setup.rs` | `ask-setup`: the page that chooses the service, its key, and its models |
-| `ask/usage.rs` | The spending ledger and `ask-usage` |
-| `ask/text.rs`, `ask/value.rs` | Clipping and quote checks; a JSON value for the API |
 
 The core module receives parsed values and returns state. Filesystem access,
 process execution, JSON parsing, and output formatting remain in the surrounding
@@ -71,23 +62,32 @@ existing filesystem behavior.
 A segment holds events, each an `@ebira` header line of tab-separated
 `key=value` fields followed by a body of `body_len` bytes and a newline. The
 header names the source reference, session, turn, kind, sender, channel, and
-whether the projection cut a value (`cut=1`). The body is a list of fields, each
+whether the projection cut a value (`cut=1`). Format 9 also stores FNV-1a
+fingerprints for the complete source line and the prefix through that line.
+These detect accidental changes. The body is a list of fields, each
 `path\tlen\tvalue\n` with `len` the byte length of the value, so any value,
 newlines included, reads back exactly (`format::push_field`, `format::body_fields`).
 
 ## Indexing
 
 `ebira sync` reads the registered sources plus any `--source`. When no corpus
-exists and no source is named, it registers the Claude Code and Codex transcript
-directories that exist (`$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`,
-`$CODEX_HOME/sessions` and `archived_sessions` or the same under `~/.codex`).
-`--rebuild` discards the projection and builds it again; with `--source` the
-given sources replace the registered ones.
+exists and no source is named, it registers the existing `sessions` and
+`archived_sessions` directories under `$CODEX_HOME` (default `~/.codex`).
+`--rebuild` builds the projection again. With `--source` the given sources
+replace the external inputs, keeping managed copies. A format or rules upgrade retires a registered
+root only if all its known logs came from unsupported apps. Empty and mixed
+roots stay registered. Explicit inputs and managed imports are added afterward.
+If no inputs remain, sync requests an explicit source. The upgraded catalog
+is published after the timeline and input list so a retry after interruption
+applies the same exclusions. Readers require current rules. `status` can
+report outdated rules if the catalog format is readable.
 
 The logs are the source of truth. The catalog header records the storage format
 (`v=`), the date offset (`tz=`), and the reading rules (`rules=`) the corpus was
-made under. A sync that finds another format or other rules rebuilds the corpus
-in full and names the `rebuild_cause`; the rules version changes with any change
+made under. Formats 7 and 8 have known row layouts and can be migrated. Unknown
+headers stop the sync before any input paths are taken from the table. A format
+upgrade or rules change rebuilds the corpus in full and names the
+`rebuild_cause`. The rules version changes with any change
 to what a sync writes for the same logs, and a test of `core.rs` fingerprints the
 classification and the dates of representative records so that such a change
 cannot go unversioned. An incremental sync keeps the corpus's date offset.
@@ -97,8 +97,8 @@ Each source file goes through these operations:
 ```text
 source path
   -> JSONL bytes (decompressed for `.jsonl.zst`)
-  -> source kind (a `.claude` or `.codex` directory, else the first records)
-  -> source origin (path, and the opening session_meta record for Codex)
+  -> source kind (a `.codex` directory, else the first records)
+  -> source origin (opening session_meta record for Codex)
   -> JSONL record reader
   -> scalar field extraction
   -> event kind and sender
@@ -106,8 +106,11 @@ source path
   -> corpus segment, catalog, and timeline entries
 ```
 
-The source catalog stores a checkpoint for each JSONL file. Append-only updates
-resume at the last complete record. An incomplete final line remains pending for
+The source catalog stores a checkpoint, a fingerprint of the committed JSONL
+bytes and the total size of the projected segments for each file. Before
+appending, sync reads the committed prefix as a byte stream to verify it is
+unchanged. Only the new records need JSON parsing. A truncated segment
+triggers a rebuild even when the log itself is unchanged. An incomplete final line remains pending for
 the next sync. The checkpoint includes the working directory in effect, so an
 appended record without its own `cwd` inherits the thread's, as Codex records
 after `session_meta` and `turn_context` do. A file that changed other than by
@@ -132,12 +135,10 @@ compressed log is read as the JSONL it holds, by `logfile.rs` and `zstd.rs`:
 A compressed log is read from its start: reaching a later offset decompresses
 everything before it.
 
-A log an app moves keeps its source id too (Claude Code's desktop app moves a
-session's transcript when the session moves to a folder). A log gone from its
-path, and not only unreadable, is the same log as a new one when both were written
-by the same agent, have the same file name, and the new file holds, at the bytes
-where the corpus read the old one's first and last eight records, complete records
-of the same length and time. The new file is then read in full under the old id,
+A moved log keeps its source id. When the original path disappears, Ebira checks
+whether it can match the log to a new file. Both must have been written
+by the same agent and have the same file name. The fingerprint of all previously
+indexed bytes must match. The new file is then read in full under the old id,
 with the disposition `source_moved`. A copy beside its original, or a different
 log with the same name, is a log of its own.
 
@@ -177,27 +178,12 @@ it.
 
 ## Senders
 
-The origin of a whole source is decided first: a Claude Code transcript, a
-Claude Code subagent transcript (`subagents/`), a Codex thread, a Codex child
-thread (`parent_thread_id` or a `subagent` source), or a Codex thread started
-by `codex exec`. Each record then gets a sender and a channel (`via`) from its
-own markers:
+Ebira classifies a source as a Codex thread, a child thread
+(`parent_thread_id` or a `subagent` source), an execution started by
+`codex exec`, or generic JSONL. Each record then gets a sender and channel
+(`via`) from its own markers.
 
-- Claude Code user records: `isCompactSummary` is a summary, a `tool_result`
-  is a tool result, `isMeta` is injected, subagent transcripts carry the
-  parent's prompts. The remaining text, with `<system-reminder>` blocks
-  removed, is the person's unless it opens with a tag the harness writes
-  (`task-notification`, `agent-message`, `local-command-stdout`, and similar)
-  or is the mark Claude Code writes when the person stops the agent
-  (`[Request interrupted by user]`, also `for tool use`), which is system text
-  (`via: interrupted`). Claude Desktop names where each turn came from
-  (`turnOrigin`). A turn the app itself started (`sdk`) is not the person's: a
-  notice it writes in a tag of its own, such as `<side-sessions-event>`, is
-  system text (`via: notification`), and the brief another session wrote for a
-  session it started is an agent's (`via: session_brief`).
-  `queued_command` attachments are the person's prompts typed while the agent
-  was working, unless they are notifications.
-- Structured answers to Claude Code's `AskUserQuestion` and Codex's
+- Structured answers to Codex's
   `request_user_input` are the person's messages (`via: question_reply`). Each
   answer must match a native question call and one of its declared questions.
   The projection keeps the answer text in full, without the agent's question or
@@ -220,25 +206,19 @@ own markers:
   when they sent only files. The tags Codex writes around an attached image
   (`<image name=… path=…>`, `</image>`) are items of their own and are dropped;
   the image is counted.
-- A message that opens with Claude Code's compaction sentence is a summary in
-  either format. Codex's `compacted` record is a summary when its `message`
-  holds text, and otherwise the boundary, like Claude Code's `compact_boundary`.
-  These two record types are the compactions `resume` counts (`core::is_compaction`).
-- A prompt typed while the agent was working (`queued_command`) is a user-role
-  record whoever wrote it, as a typed one is; the sender tells them apart.
+- `resume` counts each `compacted` record once. A nonempty `message`
+  makes the record a summary. An empty one marks a boundary.
 - A record's type comes from fixed paths (`/payload/type`, an envelope's
   `type`, then the top-level `/type`), never from a `type` nested deeper.
-- Which agent wrote a log (`claude`, `codex`, `other`) is decided by the nearest
-  `.claude` or `.codex` directory above it, else by its first records, and only
-  once it holds a complete record: the agent is part of the source id, which
-  must not change. Model reasoning (thinking blocks, Codex reasoning records)
-  is not projected.
+- Logs under `.codex` are recognized by their path. For other paths, the
+  first complete records determine whether the source is `codex` or `other`.
+  This classification is part of the source id. Model reasoning stays in
+  the original records.
 
 A person's message is projected as its text only, length-delimited so that
 multi-line text reads back exactly, with images counted rather than stored. The
 text is kept as sent; where an injected block opened or closed it, the whitespace
-around the cut goes with the block. A message of images alone is the person's in
-either format.
+around the cut goes with the block. An image-only message also counts as the person's.
 Only a person's message (or a record in a format without sender markers) opens
 a turn, so notifications, injected context, and summaries stay inside the
 person's turn.
@@ -248,8 +228,12 @@ separate dispositions. `--rebuild-source` reads again the logs at a path, one lo
 or every log under a directory; a path that names none of the logs the sync reads
 is an error.
 
-The source catalog is written before processing starts so interrupted builds can
-resume pending paths. Partial corpus segments are removed during recovery.
+Temporary catalogs and input lists never supply registrations to readers.
+A pending catalog blocks reads until sync finishes. With no committed catalog,
+an interrupted sync requires explicit source paths. Sync publishes the
+normalized catalog after the timeline and input list. Cleanup is scoped to
+the previous and current sources. Unregistered files in the old storage
+directory are left alone.
 
 ## Managed imports
 
@@ -262,8 +246,9 @@ are, into the managed store and writes two registries:
   and modification time.
 
 Every sync includes all registered managed imports, and `ebira status` lists
-them. Missing or unreadable managed files remain visible through command
-dispositions and status output.
+them. Inventory checks relative paths and lengths against the per-import file
+list. A partial copy stops sync before any projections change. A missing root
+remains registered and is reported as unavailable.
 
 ## Source references
 
@@ -272,8 +257,9 @@ byte length. `ebira context` uses this location to read the corresponding JSONL
 record. Managed imports resolve to the copied JSONL.
 
 A record is read from its log only while the log is the file the corpus read
-(`corpus::open_log`, by the freshness test below). A log that only grew keeps
-every byte a reference names. For a log replaced or rewritten since the sync,
+(`corpus::open_log`, by the freshness test below). Raw search and brief recovery verify
+the indexed prefix when a log has grown. Context verifies the prefix through
+the selected records so a later edit does not invalidate earlier references. For a log replaced or rewritten since the sync,
 `context` returns `source_changed_since_projection` and no bytes, a raw search
 counts the log unreachable, `resume --brief` quotes no reply from it, and
 `follow` reads it from its start; the next sync reads it again.
@@ -320,7 +306,7 @@ sender's.
 
 The person's messages have one definition, in `core.rs`, which `said`,
 `resume`, and `follow` share: records whose sender is the person, listed once
-when the same text was stored twice with the same timestamp
+when the same text was stored twice with the same timestamp in one session
 (`core::SeenMessages`). Imported copies (`via: imported`) are counted but listed
 only when requested. A message is read whole, however long, and in whatever
 shape the log writes it; `follow` keeps no list of shapes of its own for them.
@@ -334,18 +320,16 @@ the other filters apply to event headers.
 them once more (`turns.rs`), each only up to the end of the turn of its last
 message on the page: the agent's last reply before each message, and the agent's
 replies in the turn it opened, up to the person's next message. A reply is the
-visible text of an assistant record (Claude's `text` blocks, Codex's
-`output_text` blocks and `agent_message` events), without thinking, tool calls,
+visible text of a Codex assistant record (`output_text` blocks and
+`agent_message` events), without thinking, tool calls,
 or the memory citations Codex appends. A message Codex wrote twice at the same
 time, as an item and as an event, is one message; its second copy does not end
-the turn, and a reply written twice is counted once. `ask` reads the same turns
-for its screen.
+the turn, and a reply written twice is counted once.
 
-A `--session` is resolved once, by `corpus::session_sources`: the session's
-sources are those whose records declare it, which takes in the transcripts of the
-agents it started (Claude Code subagents and Codex child threads record their
-parent's session), and its main transcript is the one source outside
-`subagents/` whose file name carries the session id. `said` reads all of them;
+`corpus::session_sources` resolves `--session` to all sources whose records
+declare that session, including child threads that record the parent session
+id. A unique file name carrying the session id identifies the main transcript.
+`said` reads all sources for the session.
 `resume` and `follow` read the main transcript. `follow` looks for a file named by
 the session under the registered source roots only when the corpus has not read
 the session yet.
@@ -353,8 +337,7 @@ the session yet.
 ## Sessions
 
 `sessions` lists the conversations, one entry for each session id the records
-carry, so a subagent's transcript counts in its parent's session and a log that
-moved stays in its session. Each entry gives the span of the session's records,
+carry. A moved log stays in its session. Each entry gives the span of the session's records,
 the places it worked (its working directories as paths, without those inside
 another one listed), the person's messages counted as `said` counts them, the
 agent's records, compactions, logs, and the first and last of the person's
@@ -367,8 +350,9 @@ joined in file order, so the counts are those of a reading in order.
 
 `timeline.tsv` stores date runs, event counts, session counts, kind counts, and
 record locations. The corpus header records a fixed timezone offset. A build from
-scratch uses `EBIRA_TZ_OFFSET`; incremental syncs and reads use the offset stored
-in the corpus.
+scratch uses `EBIRA_TZ_OFFSET`. Reads and incremental syncs use the saved offset.
+Rebuilds keep it unless explicitly overridden. A time bound inside a day
+causes the map to recount that day's matching records.
 
 Time has one reading, in `time.rs`, used for dates, ordering, and ranges alike. A
 timestamp names an instant; one written without a zone is local time at the corpus
@@ -378,10 +362,9 @@ date and every bounded range, and it sorts after the dated records. A `--from` o
 instant. A bound that cannot be read is an error, and so is an `EBIRA_TZ_OFFSET`
 that is not an offset.
 
-Times are shown at the corpus offset, and say so: the text views name the zone
-(`UTC+09:00`) in their first line or with each record, and `ask` tells its models
-the zone and names it in its result. JSON keeps each record's `timestamp` as its
-log wrote it; the lists of records add `local_time` at the corpus offset.
+Text views show times at the corpus offset and name the zone (for example
+`UTC+09:00`) in the first line or with each record. JSON keeps the original
+`timestamp` and adds `local_time` at the corpus offset in lists of records.
 
 ## Turn recovery
 
@@ -407,81 +390,11 @@ of them; asking Git about each name took minutes for a large corpus when the
 repository was on a slow file system. The result lists each commit with the
 earliest records that mention it.
 
-## Ask
-
-`ask` reads the corpus as the other commands do and gives the models only what
-it read. A round's search strings, each with its spacing variants (a space or
-none between Latin letters and Japanese), go through one pass of `said` and one
-of `search`; the literal match itself is unchanged. The records around a hit are
-the corpus events of its log, named by their sender and kind; the answer's quotes
-are checked against the text the model was given, and each finding names the
-record it came from. When the screen judges no record found relevant, the answer
-reads the closest instead, and is told so. The corpus lock is held for each read,
-not while a model is answering, so a sync can run between.
-
-The person's messages are the one part of a history small enough to read whole:
-a few thousand in a corpus of a million records. So `ask` sweeps them: one pass
-of `said` without a query gives every message the person wrote in the scope
-(`records::Corpus::person_all`; a `--cwd` bound takes every message of the
-sessions that have a message in that directory, since an app moves a session
-between folders), and the cheap model screens the newest `--sweep-limit` of them
-against the question in chunks of forty, in the order written, with the same
-scores as the search's screen. Each message comes with the agent's words around it
-(`turns.rs`: the last 120 characters of the reply before it, and the turn's last
-reply cut to 240 around its middle), and a message longer than the screen shows
-is screened in overlapping pieces of 500 characters, the message taking its best
-piece's score; the answer is then shown that piece between the message's head and
-tail. The relevant ones join the pool as the search's hits do. The answer reads
-the best of the pool with their context, the higher score first and one session at
-a time; the person's relevant messages beyond those go to it as a digest, one line
-each of at most 240 characters, identical messages once with their count, the
-central before the background and one session at a time, within 36,000
-characters, oldest first, as evidence of their own so that a quote from them is
-checked and cited like any other. `--delivery current` keeps the earlier way: the
-best 40 in the order found, and at most 300 in the digest, the earliest and the
-latest halves when there are more. After a sweep, the check for later changes screens every
-later message of the person's (the earliest and the latest 200 when there are
-more) instead of searching for strings. The same pass gives the plan model a
-sample of how the person writes, spread over the scope, before it chooses the
-strings; when no record holds any string, the plan model is asked once more with
-the strings that failed. The result reports what was screened and what was not
-read: the sweep's counts, the sessions in the scope that contributed no record,
-and, for a string held by more records than were taken, the time of the oldest
-taken. `--no-sweep` leaves the person's side to the strings alone, as before.
-`--export` writes the records read and the sweep's relevant messages to a file.
-`--evidence-only` stops before the answer and writes, as JSON, what the answer
-would read (each block as shown, and the records in it), what the steps before it
-found, screened and judged, and the path of each source; `evals/run.py --evidence`
-measures from it how far each record a question should cite gets.
-
-Ebira keeps no summary of the records. The corpus holds the records' own fields
-and where each record is in its log, and an index would hold where text occurs,
-never what it means. Every answer is derived from the records again, and no
-model's reading enters the corpus.
-
-The steps of `ask` hand the client a model, instructions, and the JSON schema of
-the reply; only the client knows the service. It speaks the Claude Messages API,
-or the OpenAI Chat Completions API that other services and local servers speak.
-For the latter the schema also goes into the instructions, since some services
-ignore `response_format`, and a request the service refuses in part is sent again
-without that part.
-
-The service and its models come from the flags, else from the `EBIRA_ASK_*`
-variables of the process, else from the Windows user environment, where
-`ask-setup` saves them; one `reg.exe` call reads that environment, from WSL too,
-and only when a setting or the key is not given otherwise. A default is saved as
-nothing, so a later version's defaults apply. The API key comes from the
-service's variable (`ANTHROPIC_API_KEY` unless another is named), in the process
-or in the Windows user environment; curl receives it on its standard input, never
-on a command line, and `ask-setup` hands it to PowerShell the same way. Each call
-is appended to `<data>/ask/usage.tsv` with its tokens, an estimated price (Claude
-models only), and the run it belongs to.
-
 ## Output
 
-Commands write one JSON object to standard output, through one writer
-(`json.rs`); `help`, `--version`, and `--format text` (`said`, `search`, `context`,
-`ask`, `ask-usage`) write plain text.
+Commands write one JSON object to standard output through `json.rs`.
+`help` and `--version` print plain text. The `said`, `sessions`, `search`, and
+`context` commands also support `--format text`.
 `disposition` identifies the command result. Errors use `disposition: "error"`
 with a `reason` field and exit with status 1; a request that cannot be served,
 such as a date-map filter that needs `--date`, is an error too. A

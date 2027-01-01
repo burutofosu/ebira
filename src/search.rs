@@ -54,9 +54,6 @@ pub struct SearchRequest {
     pub raw: bool,
     /// `--order desc`: the newest matches first. The default stays chronological.
     pub newest_first: bool,
-    /// Leave out the records of another agent's conversation imported into a Codex thread:
-    /// copies stamped when they were imported, whose originals carry the real times.
-    pub skip_imported: bool,
     /// `--format text`: the matches as text to read, instead of one JSON object.
     pub text_format: bool,
 }
@@ -107,12 +104,11 @@ struct SearchStats {
     unreachable_sources: BTreeSet<String>,
 }
 
+/// A worker reads the segments of each source together. Keep only its current log,
+/// including a failed open, so descriptors and decompression buffers stay bounded.
 #[derive(Default)]
-/// The logs a raw search reads, each opened once. A log that was replaced or rewritten since
-/// the sync is not read: its records are elsewhere now, so it counts as unreachable until the
-/// next sync.
 struct SourceReaders {
-    open: BTreeMap<String, Option<LogFile>>,
+    current: Option<(String, Option<LogFile>)>,
 }
 
 impl SourceReaders {
@@ -121,14 +117,14 @@ impl SourceReaders {
         source_id: &str,
         catalog: &BTreeMap<String, SourceEntry>,
     ) -> Option<&mut LogFile> {
-        self.open
-            .entry(source_id.to_string())
-            .or_insert_with(|| {
-                catalog
-                    .get(source_id)
-                    .and_then(|entry| corpus::open_log(entry).0)
-            })
-            .as_mut()
+        if self.current.as_ref().is_none_or(|(id, _)| id != source_id) {
+            self.current = None;
+            let log = catalog
+                .get(source_id)
+                .and_then(|entry| corpus::open_log(entry).0);
+            self.current = Some((source_id.to_owned(), log));
+        }
+        self.current.as_mut()?.1.as_mut()
     }
 }
 
@@ -142,13 +138,13 @@ struct Facets {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SearchHit {
-    pub(crate) header: EventHeader,
-    pub(crate) source_path: String,
+struct SearchHit {
+    header: EventHeader,
+    source_path: String,
     /// The path of the field whose value holds the query; none for raw records and listings.
-    pub(crate) field: Option<String>,
+    field: Option<String>,
     /// The text quoted from the record; none when it has none, or was not read.
-    pub(crate) snippet: Option<String>,
+    snippet: Option<String>,
     /// The instant of `header.timestamp` at the corpus offset, for ordering.
     instant: Option<i128>,
 }
@@ -293,6 +289,12 @@ fn text_header(request: &SearchRequest, coverage: &Coverage, queries: Option<usi
 /// `ebira context` takes, then the field and the quoted text.
 fn text_matches(request: &SearchRequest, stats: &SearchStats, coverage: &Coverage) -> String {
     let mut text = String::new();
+    if request.raw && coverage.unreadable_records > 0 {
+        text.push_str(&format!(
+            "\n# {} records changed or could not be read. Check the logs and run `ebira sync` before retrying.\n",
+            coverage.unreadable_records,
+        ));
+    }
     if stats.matched_events == 0 {
         // What the JSON view's disposition says, so that no match is not taken for absence.
         text.push_str(&format!("\n# no match: {}", coverage.empty_disposition()));
@@ -334,36 +336,15 @@ fn text_matches(request: &SearchRequest, stats: &SearchStats, coverage: &Coverag
 }
 
 /// What one pass over the corpus found for several queries.
-pub(crate) struct ManyFound<'a> {
+struct ManyFound<'a> {
     scope: corpus::Scope<'a>,
     files: Vec<std::path::PathBuf>,
     /// One per query, in their order.
     stats: Vec<SearchStats>,
 }
 
-impl ManyFound<'_> {
-    /// How many records hold the query at `index`.
-    pub(crate) fn total(&self, index: usize) -> u64 {
-        self.stats[index].matched_events
-    }
-
-    /// The page of records for the query at `index`, in the request's order.
-    pub(crate) fn hits(&self, index: usize) -> &[SearchHit] {
-        &self.stats[index].returned
-    }
-
-    /// The earliest time through which a source in scope was read into the corpus.
-    pub(crate) fn synced_through_ms(&self) -> Option<u64> {
-        self.scope
-            .sources
-            .iter()
-            .map(|entry| entry.synced_at_ms)
-            .min()
-    }
-}
-
 /// Scans the corpus once for every query, also collecting date maps for history requests.
-pub(crate) fn find_many<'a>(
+fn find_many<'a>(
     root: &Path,
     catalog: &'a BTreeMap<String, SourceEntry>,
     request: &SearchRequest,
@@ -431,7 +412,7 @@ pub fn timeline(root: &Path, request: TimelineRequest) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--session, --role, --kind, and --sender need --date: the date map counts runs of              records, not the records themselves",
+            "--session, --role, --kind, and --sender need --date: the date map counts runs of records",
         ));
     }
     let scope = corpus::scope(&catalog, request.source_id.as_deref(), None);
@@ -449,6 +430,39 @@ pub fn timeline(root: &Path, request: TimelineRequest) -> io::Result<()> {
             {
                 continue;
             }
+            let source_path = catalog
+                .get(source_id)
+                .map(|entry| entry.path.as_str())
+                .unwrap_or_default();
+            if request
+                .range
+                .has_time_bound_on(&run.date, request.offset_minutes)
+            {
+                // Only full days can reuse the precomputed totals and references.
+                let path = corpus::timeline_corpus_file(root, &run.corpus_file)?;
+                let mut sessions = BTreeSet::new();
+                let mut first = true;
+                scan_timeline_run(&path, run, source_path, &request, |hit| {
+                    let bucket = dates.entry(run.date.clone()).or_default();
+                    if first {
+                        first = false;
+                        bucket.source_ids.insert(source_id.clone());
+                        bucket.runs += 1;
+                    }
+                    bucket.event_count += 1;
+                    if !hit.header.session.is_empty() && sessions.insert(hit.header.session.clone())
+                    {
+                        bucket.session_count += 1;
+                    }
+                    *bucket
+                        .kind_counts
+                        .entry(hit.header.kind.clone())
+                        .or_default() += 1;
+                    choose_timeline_pointer(&mut bucket.first, hit.clone(), false);
+                    choose_timeline_pointer(&mut bucket.last, hit, true);
+                })?;
+                continue;
+            }
             let bucket = dates.entry(run.date.clone()).or_default();
             bucket.event_count = bucket.event_count.saturating_add(run.bucket.event_count);
             bucket.session_count = bucket
@@ -464,21 +478,17 @@ pub fn timeline(root: &Path, request: TimelineRequest) -> io::Result<()> {
                     .unwrap_or(0)
                     .saturating_add(*count);
             }
-            let source_path = catalog
-                .get(source_id)
-                .map(|entry| entry.path.clone())
-                .unwrap_or_default();
             if let Some(reference) = run.bucket.first.as_ref() {
                 choose_timeline_pointer(
                     &mut bucket.first,
-                    timeline_hit(source_id, &source_path, reference, request.offset_minutes),
+                    timeline_hit(source_id, source_path, reference, request.offset_minutes),
                     false,
                 );
             }
             if let Some(reference) = run.bucket.last.as_ref() {
                 choose_timeline_pointer(
                     &mut bucket.last,
-                    timeline_hit(source_id, &source_path, reference, request.offset_minutes),
+                    timeline_hit(source_id, source_path, reference, request.offset_minutes),
                     true,
                 );
             }
@@ -805,7 +815,7 @@ fn timeline_events(
         scanned_bytes =
             scanned_bytes.saturating_add(run.corpus_end.saturating_sub(run.corpus_start));
         scanned_runs = scanned_runs.saturating_add(1);
-        scan_timeline_run(&path, run, &source_path, request, &mut page)?;
+        scan_timeline_run(&path, run, &source_path, request, |hit| page.push(hit))?;
     }
     let total = page.total;
     let start = usize::try_from(request.offset)
@@ -859,7 +869,7 @@ fn scan_timeline_run(
     run: &TimelineRun,
     source_path: &str,
     request: &TimelineRequest,
-    page: &mut TimelinePage,
+    mut accept: impl FnMut(SearchHit),
 ) -> io::Result<()> {
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(SEARCH_BUFFER_SIZE, file);
@@ -878,9 +888,14 @@ fn scan_timeline_run(
         current_offset = current_offset.saturating_add(read as u64);
         let header = parse_event_header_checked(path, &header_line)?;
         let body_len = header.body_len;
-        let mut body = Vec::new();
-        read_whole(&mut reader, body_len, &mut body)?;
-        let head = values_head(&body, TIMELINE_SNIPPET_BYTES);
+        let head = if request.date.is_some() {
+            let mut body = Vec::new();
+            read_whole(&mut reader, body_len, &mut body)?;
+            values_head(&body, TIMELINE_SNIPPET_BYTES)
+        } else {
+            skip_body(&mut reader, body_len)?;
+            None
+        };
         current_offset = current_offset.saturating_add(body_len);
         let mut separator = [0u8; 1];
         reader.read_exact(&mut separator)?;
@@ -918,7 +933,7 @@ fn scan_timeline_run(
         {
             continue;
         }
-        page.push(SearchHit {
+        accept(SearchHit {
             instant: time::instant(&header.timestamp, request.offset_minutes),
             header,
             source_path: source_path.to_string(),
@@ -1598,7 +1613,7 @@ fn recovery_actions(
     matched_events: u64,
 ) -> Vec<String> {
     let mut actions = Vec::new();
-    if coverage.stale_sources > 0 {
+    if coverage.stale_sources > 0 || coverage.unreadable_records > 0 {
         actions.push(
             json::Object::new()
                 .name("action", "sync")
@@ -1749,8 +1764,6 @@ struct Span {
     records: u64,
     /// The line of the first record, when the corpus holds the one named.
     line: Option<u64>,
-    /// The corpus's record at the bytes named.
-    anchor: Option<EventHeader>,
 }
 
 fn neighbouring_span(
@@ -1764,10 +1777,9 @@ fn neighbouring_span(
     let mut preceding: std::collections::VecDeque<(u64, u64, u64)> = Default::default();
     let mut anchor_seen = false;
     let mut anchor_line = None;
-    let mut anchor = None;
     let mut following = Vec::new();
     let mut included = 0u64;
-    for path in corpus::source_files(root, source_id)? {
+    'segments: for path in corpus::source_files(root, source_id)? {
         let file = File::open(&path)?;
         let mut reader = BufReader::with_capacity(SEARCH_BUFFER_SIZE, file);
         let mut header_line = Vec::new();
@@ -1791,16 +1803,15 @@ fn neighbouring_span(
             } else if header.byte_start == byte_start {
                 anchor_seen = true;
                 anchor_line = Some(header.line);
-                anchor = Some(header);
             } else if before > 0 {
                 if preceding.len() == before {
                     preceding.pop_front();
                 }
                 preceding.push_back(bounds);
             }
-        }
-        if anchor_seen && following.len() >= after {
-            break;
+            if anchor_seen && following.len() >= after {
+                break 'segments;
+            }
         }
     }
     let mut start = byte_start;
@@ -1820,7 +1831,6 @@ fn neighbouring_span(
         byte_len: end.saturating_sub(start),
         records: included,
         line,
-        anchor,
     })
 }
 
@@ -1840,34 +1850,18 @@ pub fn context(
             format!("source_id not found in catalog: {}", source_id),
         )
     })?;
-    let (file, freshness) = corpus::open_log(entry);
+    let (file, freshness) = corpus::open_context_log(entry);
     if freshness == corpus::Freshness::Unreachable {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("{}: the log of {} cannot be read", entry.path, source_id),
         ));
     }
-    // A log that grew since the sync is taken to have been appended to; the record the reference
-    // names is checked against the corpus all the same, since a log rewritten in place where it
-    // was read holds another record there now.
-    let grew = matches!(freshness, corpus::Freshness::Behind(_));
-    let record_start = byte_start;
-    let (byte_start, byte_len, neighbours, line, anchor) = if before == 0 && after == 0 {
-        let anchor = if grew {
-            neighbouring_span(root, source_id, byte_start, byte_len, 0, 0)?.anchor
-        } else {
-            None
-        };
-        (byte_start, byte_len, 1, None, anchor)
+    let (byte_start, byte_len, neighbours, line) = if before == 0 && after == 0 {
+        (byte_start, byte_len, 1, None)
     } else {
         let span = neighbouring_span(root, source_id, byte_start, byte_len, before, after)?;
-        (
-            span.byte_start,
-            span.byte_len,
-            span.records,
-            span.line,
-            span.anchor,
-        )
+        (span.byte_start, span.byte_len, span.records, span.line)
     };
     let observed = match &file {
         Some(file) => file.metadata().ok(),
@@ -1887,23 +1881,26 @@ pub fn context(
         Some(file) => Some(read_range(file, byte_start, byte_len, observed_size)?),
         None => None,
     };
-    let rewritten = match (&read, &anchor) {
-        (Some(bytes), Some(anchor)) if grew => {
-            let offset = (record_start - byte_start) as usize;
-            bytes
-                .get(offset..offset.saturating_add(anchor.byte_len as usize))
-                .is_some_and(|record| !corpus::still_projected(anchor, record))
-        }
-        _ => false,
+    let view = match &read {
+        Some((prior_hash, bytes)) => crate::context_text::verified_view(
+            root,
+            source_id,
+            byte_start,
+            bytes,
+            text_format,
+            *prior_hash,
+        )?,
+        None => None,
     };
-    let read = read.filter(|_| !rewritten);
+    let rewritten = read.is_some() && view.is_none();
+    let read = read.filter(|_| !rewritten).map(|(_, bytes)| bytes);
     if text_format {
         let mut text = format!(
             "# ebira context: {source_id} @{byte_start}+{byte_len}\n# source_freshness: {}\n",
             freshness.as_str()
         );
-        match &read {
-            Some(bytes) => text.push_str(&crate::context_text::render(root, source_id, byte_start, bytes)?),
+        match view {
+            Some(rendered) => text.push_str(&rendered),
             None if rewritten => text.push_str(&format!(
                 "# source_changed_since_projection: the log was rewritten where this record was; run `ebira sync --rebuild-source {}` and find a new source_ref\n",
                 entry.path
@@ -1915,8 +1912,6 @@ pub fn context(
     let next_actions = if read.is_some() {
         Vec::new()
     } else if rewritten {
-        // A sync checks only the records at the ends of a log that grew: this one has to be read
-        // again whole.
         vec![json::Object::new()
             .name("action", "sync")
             .raw(
@@ -1985,7 +1980,7 @@ fn read_range(
     byte_start: u64,
     byte_len: u64,
     source_size: u64,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(u64, Vec<u8>)> {
     let byte_end = byte_start.checked_add(byte_len).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2010,7 +2005,7 @@ fn read_range(
             ),
         ));
     }
-    file.seek(SeekFrom::Start(byte_start))?;
+    let prior_hash = corpus::hash_prefix(&mut file, byte_start)?;
     let length = usize::try_from(byte_len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2019,7 +2014,7 @@ fn read_range(
     })?;
     let mut bytes = vec![0; length];
     file.read_exact(&mut bytes)?;
-    Ok(bytes)
+    Ok((prior_hash, bytes))
 }
 
 /// What a record holds of one query: the field and the quoted text, either of which a raw
@@ -2199,7 +2194,14 @@ fn scan_source_record(
     }
     workspace.overlap.clear();
     match scan_bytes(file, header.byte_len, query, workspace) {
-        Ok(matched) => {
+        Ok((_, raw_hash)) if raw_hash != header.raw_hash => {
+            // A rewrite followed by an append looks like ordinary growth to stat().
+            // Never attribute the new bytes to the old record's sender and time.
+            stats.unreadable_records += 1;
+            stats.unreachable_sources.insert(header.source_id.clone());
+            Ok(None)
+        }
+        Ok((matched, _)) => {
             stats.scanned_records += 1;
             stats.scanned_bytes = stats.scanned_bytes.saturating_add(header.byte_len);
             Ok(matched)
@@ -2221,7 +2223,6 @@ fn request_has_filters(request: &SearchRequest) -> bool {
         || request.sender.is_some()
         || request.from.is_some()
         || request.to.is_some()
-        || request.skip_imported
 }
 
 struct Coverage {
@@ -2391,9 +2392,6 @@ fn parse_event_header_checked(path: &Path, line: &[u8]) -> io::Result<EventHeade
 }
 
 fn matches_filters(header: &EventHeader, request: &SearchRequest) -> bool {
-    if request.skip_imported && header.turn.starts_with(crate::core::IMPORTED_TURN_PREFIX) {
-        return false;
-    }
     if let Some(source_id) = request.source_id.as_deref() {
         if header.source_id != source_id {
             return false;
@@ -2559,7 +2557,8 @@ fn scan_bytes<R: Read>(
     body_len: u64,
     query: &[u8],
     workspace: &mut ScanWorkspace,
-) -> io::Result<Option<String>> {
+) -> io::Result<(Option<String>, u64)> {
+    let mut hash = corpus::FNV_OFFSET;
     let mut remaining = body_len;
     let overlap_len = query.len().saturating_sub(1);
     let chunk_size = BODY_CHUNK_SIZE.max(query.len());
@@ -2567,6 +2566,7 @@ fn scan_bytes<R: Read>(
     while remaining > 0 {
         let chunk_len = usize::try_from(remaining.min(chunk_size as u64)).unwrap_or(chunk_size);
         reader.read_exact(&mut workspace.chunk[..chunk_len])?;
+        hash = corpus::extend_hash(hash, &workspace.chunk[..chunk_len]);
         remaining -= chunk_len as u64;
         if matched.is_none() {
             workspace.combined.clear();
@@ -2592,7 +2592,7 @@ fn scan_bytes<R: Read>(
             }
         }
     }
-    Ok(matched)
+    Ok((matched, hash))
 }
 
 fn skip_body<R: Read>(reader: &mut R, body_len: u64) -> io::Result<()> {
@@ -2947,7 +2947,8 @@ mod tests {
             ..TimelineRequest::default()
         };
         let mut page = TimelinePage::new(&request).expect("create timeline page");
-        scan_timeline_run(&path, &run, "", &request, &mut page).expect("scan timeline date run");
+        scan_timeline_run(&path, &run, "", &request, |hit| page.push(hit))
+            .expect("scan timeline date run");
         assert_eq!(page.total, 1);
         assert_eq!(page.hits[0].header.timestamp, "2026-02-22T11:00:00Z");
         fs::remove_dir_all(&root).expect("remove temp directory");

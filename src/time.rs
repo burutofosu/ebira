@@ -282,6 +282,14 @@ impl Range {
         after_from && before_to
     }
 
+    /// A daily total needs to be filtered record by record on a time boundary.
+    pub fn has_time_bound_on(&self, date: &str, offset_minutes: i64) -> bool {
+        self.from
+            .iter()
+            .chain(&self.to)
+            .any(|bound| matches!(bound, Bound::At(_)) && bound.day(offset_minutes) == date)
+    }
+
     /// Whether a local date, `yyyy-mm-dd`, overlaps the range.
     pub fn touches_date(&self, date: &str, offset_minutes: i64) -> bool {
         let after_from = self

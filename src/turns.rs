@@ -1,9 +1,7 @@
-//! The agent's words around the person's messages: for each message, the agent's last reply
-//! before it in its log, and the agent's replies in the turn the message opened, up to the
-//! person's next message. A short reply ("go with that", "fixed!") means nothing without them.
-//! `said --context` shows them; `ask` can give them to its screen.
+//! The replies shown by `said --context`: the last reply before each message
+//! and the last reply in the turn it opened, up to the person's next message.
 
-use crate::core::{human_text_from_body, Sender, IMPORTED_TURN_PREFIX};
+use crate::core::{human_text_from_body, SeenMessages, Sender, IMPORTED_TURN_PREFIX};
 use crate::corpus;
 use crate::format::{self, EventHeader};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,20 +23,15 @@ pub struct Reply {
 pub struct Turn {
     /// The agent's last reply before the message in its log.
     pub before: Option<Reply>,
-    /// The agent's replies in the turn the message opened, the last ones, oldest first.
-    pub replies: Vec<Reply>,
+    /// The agent's last reply in this turn.
+    pub after: Option<Reply>,
     /// How many replies the turn held in all.
     pub reply_count: usize,
 }
 
-/// For each of the person's messages, named by source id and byte offset, the agent's words
-/// around it, keeping the last `max_replies` replies of its turn. Each log that holds one is
-/// read once, up to the end of the turn of the last message named in it.
-pub fn read(
-    root: &Path,
-    messages: &[(String, u64)],
-    max_replies: usize,
-) -> io::Result<HashMap<(String, u64), Turn>> {
+/// Find the replies around each message identified by source id and byte offset.
+/// Read each log once, through the last requested turn.
+pub fn read(root: &Path, messages: &[(String, u64)]) -> io::Result<HashMap<(String, u64), Turn>> {
     let mut wanted: BTreeMap<&str, HashSet<u64>> = BTreeMap::new();
     for (source_id, byte_start) in messages {
         wanted
@@ -48,7 +41,7 @@ pub fn read(
     }
     let mut out = HashMap::new();
     for (source_id, starts) in wanted {
-        read_source(root, source_id, &starts, max_replies.max(1), &mut out)?;
+        read_source(root, source_id, &starts, &mut out)?;
     }
     Ok(out)
 }
@@ -57,14 +50,12 @@ fn read_source(
     root: &Path,
     source_id: &str,
     starts: &HashSet<u64>,
-    max_replies: usize,
     out: &mut HashMap<(String, u64), Turn>,
 ) -> io::Result<()> {
     let mut last_reply: Option<Reply> = None;
-    // The message whose turn is being read, with its time and text: Codex writes the person's
-    // message twice at the same time, as an item and as an event, and the copy does not end
-    // the turn.
-    let mut current: Option<(u64, String, String)> = None;
+    // Keep the identity only while collecting the requested message's replies.
+    let mut current: Option<(u64, SeenMessages)> = None;
+    let mut session = String::new();
     let mut remaining = starts.len();
     'files: for path in corpus::source_files(root, source_id)? {
         let mut reader = BufReader::with_capacity(IO_BUFFER_SIZE, File::open(&path)?);
@@ -80,6 +71,14 @@ fn read_source(
                     format!("{}: {}", path.display(), error),
                 )
             })?;
+            if header.source_id == source_id && header.session != session {
+                session.clone_from(&header.session);
+                last_reply = None;
+                current = None;
+                if remaining == 0 {
+                    break 'files;
+                }
+            }
             let human = header.sender == Sender::Human.as_str();
             let agent = header.sender == Sender::Assistant.as_str();
             if header.source_id != source_id
@@ -94,16 +93,19 @@ fn read_source(
             skip(&mut reader, 1)?;
             let body = String::from_utf8_lossy(&body);
             if human {
-                let said = human_text_from_body(&body).0.trim().to_string();
-                if current
-                    .as_ref()
-                    .is_some_and(|(_, time, text)| *time == header.timestamp && *text == said)
-                {
-                    continue;
-                }
-                current = None;
-                let key = (source_id.to_string(), header.byte_start);
-                if starts.contains(&header.byte_start) && !out.contains_key(&key) {
+                let first = |seen: &mut SeenMessages| {
+                    seen.first(
+                        &header.timestamp,
+                        &human_text_from_body(&body).0,
+                        &header.via,
+                        &header.call_id,
+                    )
+                };
+                if starts.contains(&header.byte_start) {
+                    let key = (source_id.to_string(), header.byte_start);
+                    if out.contains_key(&key) {
+                        continue;
+                    }
                     remaining -= 1;
                     out.insert(
                         key,
@@ -112,10 +114,18 @@ fn read_source(
                             ..Turn::default()
                         },
                     );
-                    current = Some((header.byte_start, header.timestamp.clone(), said));
-                } else if remaining == 0 {
-                    // Every message named is behind, and the turn of the last one has ended.
-                    break 'files;
+                    let mut seen = SeenMessages::default();
+                    first(&mut seen);
+                    current = Some((header.byte_start, seen));
+                } else if let Some((_, seen)) = &mut current {
+                    // A copy does not end this turn. Equal answers to different
+                    // questions do, even when the other answer is off the page.
+                    if first(seen) {
+                        current = None;
+                        if remaining == 0 {
+                            break 'files;
+                        }
+                    }
                 }
                 continue;
             }
@@ -123,19 +133,16 @@ fn read_source(
                 continue;
             };
             let reply = Reply { header, text };
-            if let Some((start, ..)) = &current {
+            if let Some((start, _)) = &current {
                 if let Some(turn) = out.get_mut(&(source_id.to_string(), *start)) {
                     // Codex writes a reply twice too, as an item and as an event.
                     if turn
-                        .replies
-                        .last()
+                        .after
+                        .as_ref()
                         .is_none_or(|last| last.text != reply.text)
                     {
                         turn.reply_count += 1;
-                        turn.replies.push(reply.clone());
-                        if turn.replies.len() > max_replies {
-                            turn.replies.remove(0);
-                        }
+                        turn.after = Some(reply.clone());
                     }
                 }
             }
@@ -145,9 +152,8 @@ fn read_source(
     Ok(())
 }
 
-/// The visible text of one of the agent's records: Claude's `text` blocks, and Codex's
-/// `output_text` blocks and `agent_message` events. Thinking and tool calls are not replies.
-pub fn reply_text(header: &EventHeader, body: &str) -> Option<String> {
+/// Codex output text and agent_message events are visible replies.
+fn reply_text(header: &EventHeader, body: &str) -> Option<String> {
     let fields = format::body_fields(body);
     let value = |path: &str| {
         fields
@@ -160,10 +166,10 @@ pub fn reply_text(header: &EventHeader, body: &str) -> Option<String> {
         let Some(block) = path.strip_suffix("/type") else {
             continue;
         };
-        if !(block.starts_with("/message/content/") || block.starts_with("/payload/content/")) {
+        if !block.starts_with("/payload/content/") {
             continue;
         }
-        if matches!(kind.as_str(), "text" | "output_text") {
+        if kind == "output_text" {
             if let Some(text) = value(&format!("{block}/text")) {
                 texts.push(without_citations(text));
             }
@@ -259,16 +265,8 @@ mod tests {
 
     #[test]
     fn a_reply_is_its_visible_text_not_thinking_or_tool_calls() {
-        let claude = body(&[
-            ("/message/content/0/type", "thinking"),
-            ("/message/content/0/thinking", "hidden"),
-            ("/message/content/1/type", "text"),
-            ("/message/content/1/text", "Leaflet をおすすめします。"),
-        ]);
-        assert_eq!(
-            reply_text(&header("assistant"), &claude).as_deref(),
-            Some("Leaflet をおすすめします。")
-        );
+        let reasoning = body(&[("/payload/summary/0/text", "hidden")]);
+        assert_eq!(reply_text(&header("reasoning"), &reasoning), None);
         let codex = body(&[
             ("/payload/content/0/type", "output_text"),
             ("/payload/content/0/text", "MapLibre で実装しました。"),
@@ -294,11 +292,11 @@ mod tests {
             Some("直しました。")
         );
         let call = body(&[
-            ("/message/content/0/type", "tool_use"),
-            ("/message/content/0/name", "Bash"),
-            ("/message/content/0/input/command", "ls"),
+            ("/payload/type", "function_call"),
+            ("/payload/name", "shell"),
+            ("/payload/arguments", "ls"),
         ]);
-        assert_eq!(reply_text(&header("assistant"), &call), None);
+        assert_eq!(reply_text(&header("function_call"), &call), None);
     }
 
     #[test]

@@ -1,9 +1,7 @@
 //! `ebira said`: the person's own messages, verbatim.
 //!
-//! Claude Code and Codex logs mark who put each record into the conversation. Records whose
-//! sender is the person (typed, pasted, typed while the agent was working, slash commands,
-//! answers to an agent's question) are listed with their text and source reference, as
-//! `core::persons_message` and `core::SeenMessages` define them.
+//! Codex marks who put each record into the conversation. List the person's messages
+//! and answers with their text and source reference, using the same rules as follow.
 
 use crate::core::{human_text_from_body, persons_message, PersonsMessage, SeenMessages, Sender};
 use crate::corpus::{self, SourceEntry};
@@ -32,7 +30,7 @@ pub struct SaidRequest {
     pub source_id: Option<String>,
     /// Case-insensitive substring of the working directory the message was sent in.
     pub cwd: Option<String>,
-    /// `claude` or `codex`: the app whose log recorded the message.
+    /// `codex` or `other`: the app whose log recorded the message.
     pub app: Option<String>,
     /// The texts to look for. Each gets the list a request for it alone would give, from one
     /// pass over the corpus; without any, every message is listed.
@@ -58,24 +56,25 @@ pub struct SaidRequest {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Said {
-    pub(crate) header: EventHeader,
-    pub(crate) source_path: String,
-    /// `claude`, `codex`, or `other`, from the catalog.
-    pub(crate) app: String,
-    pub(crate) text: String,
-    pub(crate) images: usize,
+struct Said {
+    instant: Option<i128>,
+    header: EventHeader,
+    source_path: String,
+    /// The catalog classification, `codex` or `other`.
+    app: String,
+    text: String,
+    images: usize,
 }
 
 /// The person's messages that hold one query (or all of them, without a query), with the
 /// copies and imports left out of the list.
 #[derive(Default)]
-pub(crate) struct SaidList {
+struct SaidList {
     /// In the order the request asks for.
-    pub(crate) messages: Vec<Said>,
-    pub(crate) copies: u64,
-    pub(crate) imported: u64,
-    seen: SeenMessages,
+    messages: Vec<Said>,
+    copies: u64,
+    imported: u64,
+    seen: HashMap<String, SeenMessages>,
 }
 
 impl SaidList {
@@ -83,12 +82,17 @@ impl SaidList {
         let message = persons_message(&said.header.sender, &said.header.via);
         if message == Some(PersonsMessage::Imported) && !include_imported {
             self.imported += 1;
-        } else if self.seen.first(
-            &said.header.timestamp,
-            &said.text,
-            &said.header.via,
-            &said.header.call_id,
-        ) {
+        } else if self
+            .seen
+            .entry(said.header.session.clone())
+            .or_default()
+            .first(
+                &said.header.timestamp,
+                &said.text,
+                &said.header.via,
+                &said.header.call_id,
+            )
+        {
             self.messages.push(said);
         } else {
             self.copies += 1;
@@ -98,13 +102,13 @@ impl SaidList {
 
 /// What one pass over the corpus found: a list per query (one list without a query), and what
 /// the pass read.
-pub(crate) struct SaidFound {
-    pub(crate) lists: Vec<SaidList>,
+struct SaidFound {
+    lists: Vec<SaidList>,
     scanned_files: u64,
     scanned_bytes: u64,
     sources_in_scope: u64,
-    pub(crate) stale_sources: u64,
-    pub(crate) unscanned_bytes: u64,
+    stale_sources: u64,
+    unscanned_bytes: u64,
 }
 
 pub fn run(root: &Path, request: &SaidRequest) -> io::Result<()> {
@@ -185,11 +189,11 @@ fn page_turns(root: &Path, request: &SaidRequest, found: &SaidFound) -> io::Resu
         .flat_map(|list| list.messages.iter().skip(start).take(request.limit))
         .map(|said| (said.header.source_id.clone(), said.header.byte_start))
         .collect();
-    turns::read(root, &named, 1)
+    turns::read(root, &named)
 }
 
 /// The person's messages for each of the request's queries, from one pass over the corpus.
-pub(crate) fn find(root: &Path, request: &SaidRequest) -> io::Result<SaidFound> {
+fn find(root: &Path, request: &SaidRequest) -> io::Result<SaidFound> {
     let catalog = corpus::source_catalog(root)?;
     let mut scope = corpus::scope(
         &catalog,
@@ -223,13 +227,16 @@ pub(crate) fn find(root: &Path, request: &SaidRequest) -> io::Result<SaidFound> 
     }
     for list in &mut lists {
         list.messages.sort_by(|left, right| {
-            let ordering = crate::time::compare(
-                &left.header.timestamp,
-                &right.header.timestamp,
-                request.offset_minutes,
-            )
-            .then_with(|| left.header.source_id.cmp(&right.header.source_id))
-            .then_with(|| left.header.event_index.cmp(&right.header.event_index));
+            // Missing or malformed timestamps belong at the end in either order.
+            if left.instant.is_none() != right.instant.is_none() {
+                return left.instant.is_none().cmp(&right.instant.is_none());
+            }
+            let ordering = left
+                .instant
+                .cmp(&right.instant)
+                .then_with(|| left.header.timestamp.cmp(&right.header.timestamp))
+                .then_with(|| left.header.source_id.cmp(&right.header.source_id))
+                .then_with(|| left.header.event_index.cmp(&right.header.event_index));
             if request.newest_first {
                 ordering.reverse()
             } else {
@@ -271,7 +278,7 @@ impl<'a> Shown<'a> {
                 .and_then(|turn| turn.before.as_ref())
                 .map(|reply| (reply, turns::tail(&reply.text, BEFORE_CHARS))),
             after: turn.and_then(|turn| {
-                turn.replies.last().map(|reply| {
+                turn.after.as_ref().map(|reply| {
                     (
                         reply,
                         turns::middle(&reply.text, AFTER_CHARS),
@@ -282,14 +289,32 @@ impl<'a> Shown<'a> {
         }
     }
 
-    fn chars(&self) -> usize {
-        self.before
-            .as_ref()
-            .map_or(0, |(_, text)| text.chars().count())
-            + self
-                .after
+    fn lengths(&self) -> (usize, usize) {
+        (
+            self.before
                 .as_ref()
-                .map_or(0, |(_, text, _)| text.chars().count())
+                .map_or(0, |(_, text)| text.chars().count()),
+            self.after
+                .as_ref()
+                .map_or(0, |(_, text, _)| text.chars().count()),
+        )
+    }
+
+    /// Share the space left by the person's message between the two replies,
+    /// keeping the end of the question and the start of the answer.
+    fn fit(&mut self, room: usize) {
+        let (before, after) = self.lengths();
+        let keep = before.min((room / 2).max(room.saturating_sub(after)));
+        if keep == 0 {
+            self.before = None;
+        } else if let Some((_, text)) = &mut self.before {
+            *text = text.chars().skip(before - keep).collect();
+        }
+        if room == keep {
+            self.after = None;
+        } else if let Some((_, text, _)) = &mut self.after {
+            *text = text.chars().take(room - keep).collect();
+        }
     }
 }
 
@@ -315,16 +340,21 @@ impl<'a> Page<'a> {
             if entries.len() == request.limit {
                 break;
             }
-            let context = turns.map(|turns| Shown::of(turns, said));
-            let extra = context.as_ref().map_or(0, Shown::chars);
-            let length = said.text.chars().count() + extra;
-            if !entries.is_empty() && length > budget {
-                break;
+            let mut context = turns.map(|turns| Shown::of(turns, said));
+            let (before, after) = context.as_ref().map(Shown::lengths).unwrap_or_default();
+            let chars = said.text.chars().count();
+            let length = chars + before + after;
+            if length > budget {
+                if !entries.is_empty() {
+                    break;
+                }
+                if let Some(shown) = &mut context {
+                    shown.fit(budget.saturating_sub(chars));
+                }
             }
-            let room = budget.saturating_sub(extra);
-            let cut = said.text.chars().count() > room;
+            let cut = chars > budget;
             let text = if cut {
-                said.text.chars().take(room).collect()
+                said.text.chars().take(budget).collect()
             } else {
                 said.text.clone()
             };
@@ -524,6 +554,7 @@ fn scan_file(
             .unwrap_or_default();
         accept(
             Said {
+                instant: crate::time::instant(&header.timestamp, request.offset_minutes),
                 header,
                 source_path,
                 app,

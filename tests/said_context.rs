@@ -1,5 +1,5 @@
 //! `said --context`: each of the person's messages with the end of the agent's reply before it
-//! and the agent's last reply in its turn, in either app's log. Tool calls and thinking are not
+//! and the agent's last reply in its turn, in a Codex rollout. Tool calls and thinking are not
 //! replies, and Codex's second copy of a message or a reply does not split the turn.
 
 use std::path::{Path, PathBuf};
@@ -15,33 +15,36 @@ fn ebira(home: &Path) -> Command {
         .env("USERPROFILE", home)
         .env("LOCALAPPDATA", home.join("local"))
         .env("XDG_DATA_HOME", home.join("data"))
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS")
         .env_remove("EBIRA_TZ_OFFSET");
     command
 }
 
-const CLAUDE: &str = concat!(
-    r#"{"type":"user","sessionId":"c","timestamp":"2026-09-15T00:00:00Z","cwd":"/work/tabi","message":{"role":"user","content":"地図どれ使う？"}}"#,
+const ROLLOUT: &str = concat!(
+    r#"{"timestamp":"2026-09-15T00:00:00Z","type":"session_meta","payload":{"id":"c","source":"cli","cwd":"/work/tabi"}}"#,
     "\n",
-    r#"{"type":"assistant","sessionId":"c","timestamp":"2026-09-15T00:01:00Z","cwd":"/work/tabi","message":{"role":"assistant","content":[{"type":"text","text":"Leaflet がおすすめです。"}]}}"#,
+    r#"{"timestamp":"2026-09-15T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"地図どれ使う？"}]}}"#,
     "\n",
-    r#"{"type":"user","sessionId":"c","timestamp":"2026-09-15T00:05:00Z","cwd":"/work/tabi","message":{"role":"user","content":"それでいこう"}}"#,
+    r#"{"timestamp":"2026-09-15T00:01:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Leaflet がおすすめです。"}]}}"#,
     "\n",
-    r#"{"type":"assistant","sessionId":"c","timestamp":"2026-09-15T00:06:00Z","cwd":"/work/tabi","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"npm i leaflet"}}]}}"#,
+    r#"{"timestamp":"2026-09-15T00:05:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"それでいこう"}]}}"#,
     "\n",
-    r#"{"type":"user","sessionId":"c","timestamp":"2026-09-15T00:07:00Z","cwd":"/work/tabi","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"added 1 package"}]}}"#,
+    r#"{"timestamp":"2026-09-15T00:06:00Z","type":"response_item","payload":{"type":"function_call","call_id":"t1","name":"exec_command","arguments":"{\"cmd\":\"npm i leaflet\"}"}}"#,
     "\n",
-    r#"{"type":"assistant","sessionId":"c","timestamp":"2026-09-15T00:08:00Z","cwd":"/work/tabi","message":{"role":"assistant","content":[{"type":"thinking","thinking":"THINKING_IS_NOT_A_REPLY"},{"type":"text","text":"Leaflet で実装しました。"}]}}"#,
+    r#"{"timestamp":"2026-09-15T00:07:00Z","type":"response_item","payload":{"type":"function_call_output","call_id":"t1","output":"added 1 package"}}"#,
     "\n",
-    r#"{"type":"user","sessionId":"c","timestamp":"2026-09-15T00:10:00Z","cwd":"/work/tabi","message":{"role":"user","content":"次はボタンの色"}}"#,
+    r#"{"timestamp":"2026-09-15T00:08:00Z","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"THINKING_IS_NOT_A_REPLY"}}"#,
+    "\n",
+    r#"{"timestamp":"2026-09-15T00:08:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Leaflet で実装しました。"}]}}"#,
+    "\n",
+    r#"{"timestamp":"2026-09-15T00:10:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"次はボタンの色"}]}}"#,
     "\n",
 );
 
 /// The older Codex format: each message and each reply written twice, as an item and as an
 /// event, the event copy without the turn's id.
-const CODEX: &str = concat!(
+const OLDER_ROLLOUT: &str = concat!(
     r#"{"timestamp":"2026-09-16T00:00:00.000Z","type":"session_meta","payload":{"id":"x","timestamp":"2026-09-16T00:00:00.000Z","cwd":"/work/tabi","originator":"codex_cli_rs","cli_version":"0.60.0","source":"cli"}}"#,
     "\n",
     r#"{"timestamp":"2026-09-16T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
@@ -80,9 +83,9 @@ impl Logs {
         let root =
             std::env::temp_dir().join(format!("ebira-said-context-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let claude = root.join(".claude/projects/C--work-tabi/c.jsonl");
-        let codex = root.join(".codex/sessions/2026/09/16/rollout-2026-09-16T00-00-00-x.jsonl");
-        for (path, log) in [(&claude, CLAUDE), (&codex, CODEX)] {
+        let first = root.join(".codex/sessions/2026/09/15/rollout-2026-09-15T00-00-00-c.jsonl");
+        let second = root.join(".codex/sessions/2026/09/16/rollout-2026-09-16T00-00-00-x.jsonl");
+        for (path, log) in [(&first, ROLLOUT), (&second, OLDER_ROLLOUT)] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, log).unwrap();
         }
@@ -90,9 +93,9 @@ impl Logs {
         logs.run(&[
             "sync",
             "--source",
-            claude.to_str().unwrap(),
+            first.to_str().unwrap(),
             "--source",
-            codex.to_str().unwrap(),
+            second.to_str().unwrap(),
         ]);
         logs
     }

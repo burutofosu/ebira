@@ -72,7 +72,6 @@ fn run(args: &[&str]) -> String {
         .args(args)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS")
         .env_remove("EBIRA_TZ_OFFSET")

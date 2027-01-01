@@ -20,39 +20,9 @@ the same place.
 Run `ebira sync` first when the question includes recent events. If the storage
 format or reading rules changed, sync rebuilds the corpus from the logs.
 
-## Ask first
-
-When `ebira ask` has an API key (saved with `ebira ask-setup`, or
-`ANTHROPIC_API_KEY`), let Ebira do the first search and reading. Ebira reads the
-saved service, models, and key from the Windows user environment itself, also
-when your process started before they were saved, so do not read the key, pass
-it, or name a service or models yourself; without a key, `ebira ask` stops at
-once with `no API key`, at no cost.
-
-```text
-ebira ask "<the question, in the person's words>" [--cwd <project-path-part>] [--from <yyyy-mm-dd>] [--to <yyyy-mm-dd>] --format text
-```
-
-It screens every message the person wrote in the scope with the cheap model, so
-a message in other words than any search string is found too, chooses search
-strings for the agents' records, reads the records around the best of what it
-finds, checks the person's later messages for changes to each decision it
-reports, and answers with quotes, each checked against the records and cited by
-source reference. It takes one to three minutes and, with the default models,
-costs about 35 to 45 US cents a question; `--quick` costs a tenth and makes more
-mistakes about what changed later. The result says which sessions in the scope
-contributed no record. A quote marked `(not found in the records)` is not one.
-
-The answer also includes a bounded tail of recent human messages from related
-sessions, even without matching search words; its coverage is reported. A
-verified quote does not prove the conclusion is current or complete. The answer
-is a lead: read the original of every claim you rely on (below) before you report it.
-
-Without a key, or to look further, search yourself.
-
 ## Find
 
-The person's own statements across Claude Code and Codex, newest first:
+The person's own statements in Codex, newest first:
 
 ```text
 ebira said --query <text> [--cwd <project-path-part>] [--from <yyyy-mm-dd>] [--to <yyyy-mm-dd>] [--context] --format text
@@ -73,9 +43,11 @@ ebira search --query <text> [--sender human] [--cwd <project-path-part>] [--from
 ebira timeline --date <yyyy-mm-dd>
 ```
 
-Queries are literal text; `--ignore-case` folds ASCII letters only. Narrow with
-`--session`, `--source-id`, `--sender`, and `--kind`; page with `--offset` and
-the returned `next_offset`.
+Queries match literal text. `--ignore-case` folds ASCII letters only. Use
+`--session` or `--source-id` to narrow `said`, `search`, or `history`. For
+`search` and `history`, you can also select `--sender` and `--kind`. Page
+through the results with `--offset` and the returned `next_offset`. For the date
+map in `history`, pass `map.next_date_offset` to `--date-offset` separately.
 
 Text views (`--format text`) give times in the corpus's zone and name it, in
 their first line or with each record. JSON keeps each record's `timestamp` as
@@ -100,33 +72,24 @@ Use `--format json` when you need the complete raw record.
 If it reports `source_changed_since_projection`, run the sync it names (`ebira sync`,
 or `ebira sync --rebuild-source <path>` for a log rewritten in place) and search again.
 
-## A history from start to now
+## Trace a decision
 
-For how a project, tool, or decision developed and where it stands:
+1. Run `ebira history --query <name>` to find dates and sessions. Repeat
+   `--query` for former names, alternate spellings, and translations.
+2. Find the person's messages with `ebira said --query <name> --context`.
+   Read the surrounding replies to interpret short answers like "go with that".
+3. In each relevant session, read later messages even if they use different
+   words. Use `ebira said --session <id> --order asc --context --format text`.
+   To find other sessions that could change the decision, run
+   `ebira sessions --cwd <project-path-part> --from <yyyy-mm-dd>`.
+4. Check what actually happened with `ebira search` and, for code changes,
+   `ebira commits --repo <repository>`. Inspect the commits and any uncommitted
+   changes in the repository.
+5. Read each supporting original with `ebira context`. Distinguish a later
+   summary of a decision from a new decision.
 
-1. Map it with `ebira history --query <name>` for each spelling of the name: the
-   dates and sessions show when it was worked on, and the projects where.
-2. With an API key, ask as above: the answer's list of what the records do not
-   settle is the list of what to check next. Without a key, go on to step 3; the
-   other steps do not use the API.
-3. Read every message of the person's about it: one `said` pass with each
-   spelling as its own `--query` (the English name, its katakana, lowercase, a
-   former name). These are the backbone of the account; an agent's report is a
-   claim to check against them. A short reply ("go with that", "fixed!") answers
-   what the agent had just written: read it with `--context`, which shows the end
-   of the agent's reply before each message and the agent's last reply in its
-   turn, and never take a short reply's meaning from its words alone.
-4. When the work produced code, `ebira commits --repo <repository>` ties the
-   commits to the conversations, and Git dates the code itself, uncommitted
-   changes included.
-5. For where it stands now, search after the last decision with
-   `ebira search --query <name> --from <yyyy-mm-dd>`. Later records that only
-   look back, such as surveys and summaries, are not new work.
-6. Read the original of every record the account rests on, as above.
-
-The records hold what was said to Claude Code and Codex. Work done by hand or in
-other tools, and what images show, are not in them; say so where the account
-depends on it.
+The records cover the conversation with Codex. Mention any gaps where the
+account depends on work in other tools or the contents of images.
 
 ## Before calling something absent
 
@@ -142,8 +105,8 @@ depends on it.
 
 | `sender` | Meaning |
 | --- | --- |
-| `human` | The person: typed or pasted, typed while the agent worked, slash commands, answers to a question |
-| `agent` | Another agent in the user role: a subagent prompt, a Codex child or `codex exec` thread, a relayed agent message, the brief a session another one started opens with |
+| `human` | Messages, attachments and question replies from the person |
+| `agent` | A prompt in a Codex child or `codex exec` thread, or a relayed agent message |
 | `system` | Tool results, notifications, injected context |
 | `summary` | A compaction summary |
 | `assistant` | The recording agent's replies and tool calls |
@@ -157,7 +120,7 @@ decision. Another agent's words are claims to check, not the person's intent.
 
 - Separate what the records say, the chronology you derived, and your inference.
 - Cite the `source_ref` (source_id, byte_start, byte_len) of each central claim;
-  a source_id starting with `claude-` or `codex-` names the app whose log recorded it.
+  the prefix `codex-` identifies a Codex log.
 - Give times in the corpus's zone, as the text views show them, and name the
   zone once.
 - State the scope you searched and anything left unread.

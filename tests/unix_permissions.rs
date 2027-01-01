@@ -45,7 +45,6 @@ impl Fixture {
             .env("HOME", self.0.join("empty-home"))
             .env("USERPROFILE", self.0.join("empty-home"))
             .env_remove("CODEX_HOME")
-            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("EBIRA_CORPUS")
             .env_remove("EBIRA_TZ_OFFSET")
             .output()

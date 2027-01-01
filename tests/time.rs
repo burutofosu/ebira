@@ -14,7 +14,6 @@ fn ebira(args: &[&str]) -> Output {
         .args(args)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS")
         .env("EBIRA_TZ_OFFSET", "+09:00")
@@ -44,9 +43,9 @@ impl Corpus {
         let root = std::env::temp_dir().join(format!("ebira-time-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("logs")).expect("create log directory");
-        let message = |text: &str, uuid: &str, timestamp: &str| {
+        let message = |text: &str, turn_id: &str, timestamp: &str| {
             format!(
-                r#"{{"type":"user","message":{{"role":"user","content":"{text}"}},"sessionId":"s1","uuid":"{uuid}","timestamp":"{timestamp}"}}"#
+                r#"{{"timestamp":"{timestamp}","type":"event_msg","payload":{{"type":"user_message","turn_id":"{turn_id}","message":"{text}"}}}}"#
             )
         };
         let lines = [
@@ -170,7 +169,6 @@ fn bounds_and_offsets_that_cannot_be_read_are_errors() {
         ])
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS")
         .env("EBIRA_TZ_OFFSET", "nine")

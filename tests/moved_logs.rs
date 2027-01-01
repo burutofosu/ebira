@@ -8,9 +8,9 @@ const EBIRA: &str = env!("CARGO_BIN_EXE_ebira");
 
 const SESSION: &str = "5f0c2a9e-7d1b-4c3a-9e8f-2b6d1a0c4e77";
 
-fn record(uuid: &str, time: &str, text: &str) -> String {
+fn record(turn_id: &str, time: &str, text: &str) -> String {
     format!(
-        r#"{{"type":"user","sessionId":"{SESSION}","uuid":"{uuid}","timestamp":"2026-09-20T{time}Z","cwd":"/work/app","message":{{"role":"user","content":"{text}"}}}}"#
+        r#"{{"timestamp":"2026-09-20T{time}Z","type":"event_msg","payload":{{"type":"user_message","turn_id":"{turn_id}","message":"{text}"}}}}"#
     ) + "\n"
 }
 
@@ -43,7 +43,7 @@ impl Logs {
     fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("ebira-moved-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let projects = root.join(".claude").join("projects");
+        let projects = root.join(".codex").join("sessions");
         std::fs::create_dir_all(projects.join("first")).expect("create project folder");
         std::fs::write(
             projects.join("first").join(format!("{SESSION}.jsonl")),
@@ -77,7 +77,6 @@ impl Logs {
             .args(["--corpus", &self.corpus])
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)
-            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env_remove("EBIRA_CORPUS")
             .env_remove("EBIRA_TZ_OFFSET")

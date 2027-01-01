@@ -8,7 +8,6 @@ fn command(home: &Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS")
         .env_remove("EBIRA_TZ_OFFSET")
@@ -28,14 +27,16 @@ impl Logs {
     fn new(name: &str) -> Self {
         let root =
             std::env::temp_dir().join(format!("ebira-context-text-{name}-{}", std::process::id()));
-        let source = root.join(".claude/projects/test/session.jsonl");
+        let source = root.join(".codex/sessions/rollout-session.jsonl");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         let long_output = format!("{}END_OF_ORIGINAL_OUTPUT", "x".repeat(1200));
-        let log = format!(concat!(
-            "{{\"type\":\"attachment\",\"sessionId\":\"s\",\"timestamp\":\"2026-10-16T13:00:00Z\",\"attachment\":{{\"type\":\"queued_command\",\"prompt\":\"新しい決定\\n二行目\",\"origin\":{{\"kind\":\"human\"}},\"humanTurn\":true}}}}\n",
-            "{{\"type\":\"assistant\",\"sessionId\":\"s\",\"timestamp\":\"2026-10-16T13:00:01Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"HIDDEN_REASONING\",\"signature\":\"OPAQUE_SIGNATURE\"}},{{\"type\":\"text\",\"text\":\"確認します\"}},{{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":{{\"command\":\"echo evidence\"}}}}]}}}}\n",
-            "{{\"type\":\"user\",\"sessionId\":\"s\",\"timestamp\":\"2026-10-16T13:00:02Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"{}\"}}]}}}}\n"
-        ), long_output);
+        let log = concat!(
+            r#"{"type":"response_item","timestamp":"2026-10-16T13:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"新しい決定\n二行目"}]}}"#, "\n",
+            r#"{"type":"response_item","timestamp":"2026-10-16T13:00:01Z","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"HIDDEN_REASONING"}],"encrypted_content":"OPAQUE_REASONING"}}"#, "\n",
+            r#"{"type":"response_item","timestamp":"2026-10-16T13:00:01Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"確認します"}]}}"#, "\n",
+            r#"{"type":"response_item","timestamp":"2026-10-16T13:00:01Z","payload":{"type":"function_call","call_id":"t","name":"exec_command","arguments":"{\"cmd\":\"echo evidence\"}"}}"#, "\n",
+            r#"{"type":"response_item","timestamp":"2026-10-16T13:00:02Z","payload":{"type":"function_call_output","call_id":"t","output":"LONG_OUTPUT"}}"#, "\n"
+        ).replace("LONG_OUTPUT", &long_output);
         std::fs::write(&source, &log).unwrap();
         let corpus = root.join("corpus").to_str().unwrap().to_owned();
         let sync = command(
@@ -117,8 +118,8 @@ fn readable_context_keeps_original_values_sender_and_byte_references() {
         text.contains("END_OF_ORIGINAL_OUTPUT"),
         "output must not stop at the corpus preview"
     );
-    assert!(!text.contains("HIDDEN_REASONING") && !text.contains("OPAQUE_SIGNATURE"));
-    assert_eq!(text.matches("# source_ref:").count(), 3);
+    assert!(!text.contains("HIDDEN_REASONING") && !text.contains("OPAQUE_REASONING"));
+    assert_eq!(text.matches("# source_ref:").count(), 4);
     let raw = String::from_utf8(logs.context("json", logs.length).stdout).unwrap();
     assert!(
         raw.contains("HIDDEN_REASONING"),

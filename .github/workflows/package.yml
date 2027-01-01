@@ -97,7 +97,15 @@ jobs:
           executable = str((Path("target") / target / "release" / binary).resolve())
           with tempfile.TemporaryDirectory(prefix="ebira-pipe-check-") as directory:
               corpus = str(Path(directory) / "corpus")
-              subprocess.run([executable, "sync", "--corpus", corpus, "--source", "examples/claude-session.jsonl"],
+              # Older release tags shipped different examples.
+              source = Path(directory) / "sample.jsonl"
+              source.write_text(
+                  '{"type":"session_meta","payload":{"id":"sample","source":"cli"}}\n'
+                  '{"type":"event_msg","timestamp":"2026-09-01T00:00:00Z",'
+                  '"payload":{"type":"user_message","message":"pipe check"}}\n',
+                  encoding="utf-8",
+              )
+              subprocess.run([executable, "sync", "--corpus", corpus, "--source", str(source)],
                              check=True, stdout=subprocess.DEVNULL)
               for args in (["help"], ["said", "--corpus", corpus], ["said", "--corpus", corpus, "--format", "text"]):
                   reader, writer = os.pipe()

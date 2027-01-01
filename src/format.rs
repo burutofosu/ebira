@@ -7,6 +7,10 @@ pub struct EventHeader {
     pub line: u64,
     pub byte_start: u64,
     pub byte_len: u64,
+    /// Fingerprint of the entire source record, including its newline.
+    pub raw_hash: u64,
+    /// All log bytes up to and including this line.
+    pub prefix_hash: u64,
     pub session: String,
     pub turn: String,
     pub role: String,
@@ -24,15 +28,15 @@ pub struct EventHeader {
     pub body_len: u64,
 }
 
-/// v8 adds pending question calls to source checkpoints. Bodies remain length-delimited;
-/// segments and managed imports remain inside the corpus directory.
-pub const FORMAT_VERSION: &str = "8";
+/// v9 records raw fingerprints and committed byte counts so a source rewrite
+/// or truncated projection can be distinguished from an ordinary append.
+pub const FORMAT_VERSION: &str = "9";
 
 pub fn event_header_line(header: &EventHeader) -> String {
     let mut line = String::with_capacity(256);
     writeln!(
         line,
-        "@ebira\tv={}\tevent={}\tsource_id={}\tline={}\tbyte={}\tlen={}\tsession={}\tturn={}\trole={}\tkind={}\ttype={}\ttimestamp={}\tcwd={}\trepository={}\tcall_id={}\tsender={}\tvia={}\tcut={}\tbody_len={}",
+        "@ebira\tv={}\tevent={}\tsource_id={}\tline={}\tbyte={}\tlen={}\tsession={}\tturn={}\trole={}\tkind={}\ttype={}\ttimestamp={}\tcwd={}\trepository={}\tcall_id={}\tsender={}\tvia={}\tcut={}\traw_hash={}\tprefix_hash={}\tbody_len={}",
         FORMAT_VERSION,
         header.event_index,
         encode_token(&header.source_id),
@@ -51,6 +55,8 @@ pub fn event_header_line(header: &EventHeader) -> String {
         encode_token(&header.sender),
         encode_token(&header.via),
         u8::from(header.body_cut),
+        header.raw_hash,
+        header.prefix_hash,
         header.body_len,
     )
     .expect("writing to String cannot fail");
@@ -88,6 +94,8 @@ pub fn parse_event_header(line: &[u8]) -> Result<EventHeader, String> {
             "sender" => header.sender = decode_token(value)?,
             "via" => header.via = decode_token(value)?,
             "cut" => header.body_cut = value == "1",
+            "prefix_hash" => header.prefix_hash = parse_u64(value, key)?,
+            "raw_hash" => header.raw_hash = parse_u64(value, key)?,
             "body_len" => header.body_len = parse_u64(value, key)?,
             "v" if value != FORMAT_VERSION => {
                 return Err(format!(
@@ -270,7 +278,7 @@ mod tests {
     #[test]
     fn a_header_tells_its_sender_and_body_length_unparsed() {
         let header = EventHeader {
-            source_id: "claude-1".to_string(),
+            source_id: "codex-1".to_string(),
             cwd: "C:/work\tsender=human\t".to_string(),
             sender: "assistant".to_string(),
             via: "typed".to_string(),
@@ -299,14 +307,14 @@ mod tests {
     #[test]
     fn body_fields_read_back_exactly() {
         let mut body = String::new();
-        push_field(&mut body, "/message/content", "two\nlines\twith a tab\n");
+        push_field(&mut body, "/payload/message", "two\nlines\twith a tab\n");
         push_field(&mut body, "/payload/output", "");
         push_field(&mut body, "/a", "日本語");
         assert_eq!(
             body_fields(&body),
             vec![
                 (
-                    "/message/content".to_string(),
+                    "/payload/message".to_string(),
                     "two\nlines\twith a tab\n".to_string()
                 ),
                 ("/payload/output".to_string(), String::new()),

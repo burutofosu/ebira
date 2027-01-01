@@ -158,10 +158,6 @@ impl SeenMessages {
 pub enum SourceOrigin {
     #[default]
     Generic,
-    /// A Claude Code session transcript: `<project>/<session-id>.jsonl`.
-    ClaudeMain,
-    /// A Claude Code subagent transcript: `<session-id>/subagents/agent-*.jsonl`.
-    ClaudeSubagent,
     /// A Codex thread started from the Codex app or extension.
     CodexThread,
     /// A Codex thread spawned by another thread (`parent_thread_id`).
@@ -189,7 +185,10 @@ impl RecordMeta {
     /// Only a person's message (or a message in a format without sender markers) opens a turn,
     /// so notifications, injected context and compaction summaries stay inside the current one.
     fn opens_user_turn(&self) -> bool {
-        self.event_kind == EventKind::User && matches!(self.sender, Sender::Human | Sender::Unknown)
+        self.event_kind == EventKind::User
+            && matches!(self.sender, Sender::Human | Sender::Unknown)
+            // A native question was asked as part of the ongoing task.
+            && self.via != "question_reply"
     }
 }
 
@@ -208,6 +207,33 @@ pub struct SessionTurn {
     pub session: String,
     pub turn: String,
     pub has_user: bool,
+    /// The last Codex prompt can have a second copy, even across syncs.
+    pub pending_copy: Option<PromptStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptStamp {
+    pub event: bool,
+    pub hash: u64,
+}
+
+impl PromptStamp {
+    fn new(meta: &RecordMeta, body: &str) -> Option<Self> {
+        if meta.sender != Sender::Human {
+            return None;
+        }
+        let event = match meta.event_type.as_deref()? {
+            "user_message" => true,
+            "message" => false,
+            _ => return None,
+        };
+        let (text, _) = human_text_from_body(body);
+        let timestamp = meta.timestamp.as_deref().unwrap_or_default();
+        use crate::corpus::{extend_hash, FNV_OFFSET};
+        let hash = extend_hash(FNV_OFFSET, timestamp.as_bytes());
+        let hash = extend_hash(extend_hash(hash, &[0xff]), text.trim().as_bytes());
+        Some(Self { event, hash })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,6 +344,9 @@ impl IngestStateMachine {
             .filter(|value| !value.is_empty())
             .or_else(|| self.active_session.clone())
             .unwrap_or_else(|| fallback_session.to_string());
+        if self.active_session.as_ref() != Some(&session) {
+            self.active_cwd = None;
+        }
         self.active_session = Some(session.clone());
         // A Codex rollout names its working directory in session_meta and turn_context only;
         // later records inherit it so that every message can be found by project.
@@ -325,7 +354,7 @@ impl IngestStateMachine {
             Some(cwd) => self.active_cwd = Some(cwd.to_string()),
             None => meta.cwd = self.active_cwd.clone(),
         }
-        let turn = self.reducer.choose(&session, &meta, record_start);
+        let turn = self.reducer.choose(&session, &meta, &body, record_start);
         if meta.sender == Sender::Human && turn.starts_with(IMPORTED_TURN_PREFIX) {
             // A copy of another agent's conversation: the person's words, stamped at import.
             meta.via = IMPORTED_VIA.to_string();
@@ -372,7 +401,13 @@ impl TurnReducer {
         }
     }
 
-    pub fn choose(&mut self, session_id: &str, meta: &RecordMeta, record_start: u64) -> String {
+    fn choose(
+        &mut self,
+        session_id: &str,
+        meta: &RecordMeta,
+        body: &str,
+        record_start: u64,
+    ) -> String {
         let known = self.sessions.get(session_id);
         let explicit = meta.turn.clone().filter(|value| !value.is_empty());
         let starts_turn = meta
@@ -380,11 +415,18 @@ impl TurnReducer {
             .as_deref()
             .map(|value| {
                 let lower = value.to_ascii_lowercase();
-                lower.contains("turn_start") || lower.contains("turnstarted")
+                lower.contains("turn_start")
+                    || lower.contains("turnstarted")
+                    || lower == "task_started"
             })
             .unwrap_or(false);
+        let stamp = PromptStamp::new(meta, body);
+        let previous = known.and_then(|state| state.pending_copy);
+        let paired = stamp
+            .zip(previous)
+            .is_some_and(|(new, old)| new.event != old.event && new.hash == old.hash);
         let opens_turn =
-            meta.opens_user_turn() && known.map(|state| state.has_user).unwrap_or(false);
+            meta.opens_user_turn() && !paired && known.is_some_and(|state| state.has_user);
 
         let turn = match explicit {
             Some(explicit) => explicit,
@@ -402,12 +444,27 @@ impl TurnReducer {
             .filter(|state| state.turn == turn)
             .map(|state| state.has_user)
             .unwrap_or(false);
+        // Preserve the stamp through metadata but consume it on its paired record.
+        let pending_copy = if meta.opens_user_turn() {
+            stamp.filter(|_| !paired || !carried_user)
+        } else if carried_user
+            && !starts_turn
+            && !matches!(
+                meta.event_kind,
+                EventKind::Assistant | EventKind::Command | EventKind::User
+            )
+        {
+            previous
+        } else {
+            None
+        };
         self.sessions.insert(
             session_id.to_string(),
             SessionTurn {
                 session: session_id.to_string(),
                 turn: turn.clone(),
                 has_user: carried_user || meta.opens_user_turn(),
+                pending_copy,
             },
         );
         turn
@@ -480,22 +537,32 @@ pub fn select_body<F: FieldView>(
 fn select_human_body<F: FieldView>(fields: &[F]) -> String {
     let mut body = String::new();
     let mut images = 0usize;
+    let mut event_images = BTreeSet::new();
     for field in fields {
         let path = field.path();
-        if is_human_text_path(path) {
-            if let Some(value) = person_text(path, field.value()) {
+        if is_message_text_path(path) {
+            if let Some(value) = person_text(field.value()) {
                 push_field(&mut body, path, &value);
             }
-        } else if normalize_key(leaf(path)) == "type"
-            && matches!(field.value(), "image" | "input_image")
-        {
+        } else if normalize_key(leaf(path)) == "type" && field.value() == "input_image" {
             images += 1;
+        } else if let Some(index) = event_image_index(path) {
+            event_images.insert(index);
         }
     }
+    images = images.max(event_images.len());
     if images > 0 {
         push_field(&mut body, HUMAN_IMAGES_PATH, &images.to_string());
     }
     body
+}
+
+fn event_image_index(path: &str) -> Option<usize> {
+    path.strip_prefix("/payload/images/")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
 }
 
 pub const HUMAN_IMAGES_PATH: &str = "/images";
@@ -517,14 +584,9 @@ pub fn human_text_from_body(body: &str) -> (String, usize) {
     (text, images)
 }
 
-/// Decides who put a record into the log. It can also correct the kind: a compaction summary
-/// becomes `Summary`, a prompt typed while the agent was working becomes `User`, and a queued
-/// notification no longer counts as a command.
+/// Identifies the sender and marks compaction summaries.
 pub fn classify_sender<F: FieldView>(origin: SourceOrigin, fields: &[F], meta: &mut RecordMeta) {
     let (sender, via) = match origin {
-        SourceOrigin::ClaudeMain | SourceOrigin::ClaudeSubagent => {
-            claude_sender(origin, fields, meta)
-        }
         SourceOrigin::CodexThread | SourceOrigin::CodexChild | SourceOrigin::CodexExec => {
             codex_sender(origin, fields, meta)
         }
@@ -546,138 +608,6 @@ fn field_at<'a, F: FieldView>(fields: &'a [F], path: &str) -> Option<&'a str> {
         .iter()
         .find(|field| field.path() == path)
         .map(|field| field.value())
-}
-
-fn flag_at<F: FieldView>(fields: &[F], path: &str) -> bool {
-    field_at(fields, path) == Some("true")
-}
-
-fn claude_sender<F: FieldView>(
-    origin: SourceOrigin,
-    fields: &[F],
-    meta: &mut RecordMeta,
-) -> (Sender, &'static str) {
-    match field_at(fields, "/type").unwrap_or("") {
-        "user" => {
-            if flag_at(fields, "/isCompactSummary") {
-                meta.event_kind = EventKind::Summary;
-                return (Sender::Summary, "compact_summary");
-            }
-            if meta.event_kind == EventKind::Output || has_content_item_type(fields, "tool_result")
-            {
-                return (Sender::System, "tool_result");
-            }
-            if flag_at(fields, "/isMeta") {
-                return (Sender::System, "meta");
-            }
-            if origin == SourceOrigin::ClaudeSubagent || flag_at(fields, "/isSidechain") {
-                return (Sender::Agent, "subagent_prompt");
-            }
-            let text = human_text(fields);
-            let (sender, via) =
-                claude_text_sender(&text, has_content_item_type(fields, "image"), "typed");
-            if sender == Sender::Summary {
-                meta.event_kind = EventKind::Summary;
-            }
-            // Claude Desktop names where each turn came from: the person (`human`), or the app
-            // itself (`sdk`). The app writes its notices in a tag of their own, such as
-            // `<side-sessions-event>`, and opens a session another session started with the
-            // brief that session wrote. Neither is the person's.
-            if sender == Sender::Human
-                && field_at(fields, "/turnOrigin") == Some("sdk")
-                && field_at(fields, "/entrypoint") == Some("claude-desktop")
-            {
-                return if opens_with_a_tag(text.trim_start()) {
-                    (Sender::System, "notification")
-                } else {
-                    (Sender::Agent, "session_brief")
-                };
-            }
-            (sender, via)
-        }
-        "attachment" => {
-            if field_at(fields, "/attachment/type") != Some("queued_command") {
-                // Reminders, file snapshots and hook context: never the agent's own commands.
-                meta.event_kind = EventKind::Unknown;
-                return (Sender::System, "attachment");
-            }
-            if origin == SourceOrigin::ClaudeSubagent {
-                meta.event_kind = EventKind::Unknown;
-                return (Sender::Agent, "subagent_prompt");
-            }
-            let (sender, via) = claude_text_sender(&human_text(fields), false, "queued");
-            meta.event_kind = if sender == Sender::Summary {
-                EventKind::Summary
-            } else {
-                EventKind::User
-            };
-            meta.role = Some("user".to_string());
-            (sender, via)
-        }
-        "system" => {
-            // Hook summaries and API errors name hook commands; they are not the agent's own.
-            meta.event_kind = EventKind::Unknown;
-            if field_at(fields, "/subtype") == Some("compact_boundary") {
-                meta.event_type = Some("compact_boundary".to_string());
-                return (Sender::System, "compact_boundary");
-            }
-            (Sender::System, "")
-        }
-        "assistant" => (Sender::Assistant, ""),
-        _ => {
-            meta.event_kind = EventKind::Unknown;
-            (Sender::System, "")
-        }
-    }
-}
-
-fn claude_text_sender(text: &str, has_image: bool, typed: &'static str) -> (Sender, &'static str) {
-    let text = text.trim_start();
-    if text.is_empty() {
-        return if has_image {
-            (Sender::Human, typed)
-        } else {
-            (Sender::System, "injected")
-        };
-    }
-    if is_compaction_summary_text(text) {
-        return (Sender::Summary, "compact_summary");
-    }
-    if is_interrupt_marker(text) {
-        return (Sender::System, "interrupted");
-    }
-    if starts_with_tag(text, &["task-notification"]) {
-        return (Sender::System, "notification");
-    }
-    if starts_with_tag(
-        text,
-        &["agent-message", "cross-session-message", "teammate-message"],
-    ) {
-        return (Sender::Agent, "agent_message");
-    }
-    if starts_with_tag(
-        text,
-        &[
-            "local-command-stdout",
-            "local-command-stderr",
-            "local-command-caveat",
-            "bash-stdout",
-            "bash-stderr",
-        ],
-    ) || text.starts_with("Caveat: The messages below")
-    {
-        return (Sender::System, "command_output");
-    }
-    if starts_with_tag(text, &["user-prompt-submit-hook"]) {
-        return (Sender::System, "hook");
-    }
-    if starts_with_tag(text, &["command-name", "command-message", "command-args"]) {
-        return (Sender::Human, "slash_command");
-    }
-    if starts_with_tag(text, &["bash-input"]) {
-        return (Sender::Human, "shell_command");
-    }
-    (Sender::Human, typed)
 }
 
 fn codex_sender<F: FieldView>(
@@ -716,10 +646,16 @@ fn codex_record_sender<F: FieldView>(
             "assistant" => (Sender::Assistant, ""),
             _ => (Sender::System, "instructions"),
         },
-        // The response item carries the images of the same message; this event repeats its text.
+        // Some versions also attach the images to this second representation.
         ("event_msg", "user_message") => match delivered_by {
             Some(via) => (Sender::Agent, via),
-            None => codex_text_sender(&human_text(fields), codex_wraps_request(fields)),
+            None => codex_text_sender(
+                &human_text(fields),
+                codex_wraps_request(fields)
+                    || fields
+                        .iter()
+                        .any(|field| event_image_index(field.path()).is_some()),
+            ),
         },
         ("response_item", "agent_message") => (Sender::Agent, "agent_message"),
         ("event_msg", "agent_message") => (Sender::Assistant, ""),
@@ -750,9 +686,6 @@ fn codex_text_sender(text: &str, attached: bool) -> (Sender, &'static str) {
             (Sender::System, "injected")
         };
     }
-    if is_compaction_summary_text(text) {
-        return (Sender::Summary, "compact_summary");
-    }
     if text.starts_with("# AGENTS.md") {
         return (Sender::System, "instructions");
     }
@@ -775,13 +708,7 @@ fn codex_text_sender(text: &str, attached: bool) -> (Sender, &'static str) {
     if starts_with_tag(text, &["heartbeat"]) {
         return (Sender::System, "automation");
     }
-    if starts_with_tag(text, &["task-notification"]) {
-        return (Sender::System, "notification");
-    }
-    if starts_with_tag(
-        text,
-        &["codex_delegation", "subagent_notification", "agent-message"],
-    ) {
+    if starts_with_tag(text, &["codex_delegation", "subagent_notification"]) {
         return (Sender::Agent, "agent_message");
     }
     if starts_with_tag(text, &["send_user_message_question_reply"]) {
@@ -790,38 +717,8 @@ fn codex_text_sender(text: &str, attached: bool) -> (Sender, &'static str) {
     (Sender::Human, "typed")
 }
 
-/// The message Claude Code writes when the person stops a reply or a tool call,
-/// `[Request interrupted by user]` or `[Request interrupted by user for tool use]`: a mark
-/// that they stopped the agent, in the program's words, not theirs.
-fn is_interrupt_marker(text: &str) -> bool {
-    let text = text.trim();
-    text.starts_with("[Request interrupted by user") && text.ends_with(']') && !text.contains('\n')
-}
-
-/// Claude Code opens every compaction summary with this sentence. It also marks summaries
-/// that reach a log without their `isCompactSummary` flag, such as a Claude session imported
-/// into a Codex thread.
-fn is_compaction_summary_text(text: &str) -> bool {
-    text.starts_with("This session is being continued from a previous conversation")
-}
-
 /// Codex numbers the turns of a conversation imported from another agent this way.
 pub const IMPORTED_TURN_PREFIX: &str = "external-import-turn-";
-
-/// Whether the text opens with a tag of any name, such as `<side-sessions-event>`.
-fn opens_with_a_tag(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('<') else {
-        return false;
-    };
-    let name = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .unwrap_or(rest.len());
-    name > 0
-        && rest[name..]
-            .chars()
-            .next()
-            .is_some_and(|next| matches!(next, '>' | ' ' | '\n' | '\r' | '\t' | '/'))
-}
 
 fn starts_with_tag(text: &str, names: &[&str]) -> bool {
     let Some(rest) = text.strip_prefix('<') else {
@@ -839,10 +736,10 @@ fn starts_with_tag(text: &str, names: &[&str]) -> bool {
 fn human_text<F: FieldView>(fields: &[F]) -> String {
     let mut text = String::new();
     for field in fields {
-        if !is_human_text_path(field.path()) {
+        if !is_message_text_path(field.path()) {
             continue;
         }
-        let Some(value) = person_text(field.path(), field.value()) else {
+        let Some(value) = person_text(field.value()) else {
             continue;
         };
         let value = value.trim();
@@ -857,54 +754,29 @@ fn human_text<F: FieldView>(fields: &[F]) -> String {
     text
 }
 
-fn is_human_text_path(path: &str) -> bool {
-    if matches!(
-        path,
-        "/message/content" | "/attachment/prompt" | "/payload/message"
-    ) {
-        return true;
-    }
-    [
-        "/message/content/",
-        "/attachment/prompt/",
-        "/payload/content/",
-    ]
-    .iter()
-    .any(|container| {
-        path.strip_prefix(container)
+fn is_message_text_path(path: &str) -> bool {
+    path == "/payload/message"
+        || path
+            .strip_prefix("/payload/content/")
             .and_then(|rest| rest.strip_suffix("/text"))
-            .map(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
-            .unwrap_or(false)
-    })
+            .is_some_and(|index| {
+                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
 }
 
-/// Blocks that Claude Code and Codex add inside a person's message. An unterminated block is
-/// kept, because it may be text the person pasted.
-const INJECTED_BLOCKS: [(&str, &str); 2] = [
-    ("<system-reminder>", "</system-reminder>"),
-    ("<in-app-browser-context", "</in-app-browser-context>"),
-];
+/// Keep unterminated blocks because the person may have pasted the text themselves.
+const BROWSER_OPEN: &str = "<in-app-browser-context";
+const BROWSER_CLOSE: &str = "</in-app-browser-context>";
 
-/// A person's text as they sent it, from the value at `path`. Text without a tool-injected
-/// block is kept byte for byte; where a block opened or closed the value, the whitespace
-/// that set it apart from the person's words goes with it. Of a value Codex wrote, its
-/// wrapper around the message, which may follow an injected block, and the tags around an
-/// attached image are not the person's either. `None` when nothing of the person's is left.
-fn person_text<'a>(path: &str, value: &'a str) -> Option<std::borrow::Cow<'a, str>> {
-    if is_codex_text_path(path) {
-        if is_codex_image_tag(value) {
-            return None;
-        }
-        if let Some(request) = codex_request(&strip_injected_blocks(value)) {
-            return words(&request).map(|text| std::borrow::Cow::Owned(text.into_owned()));
-        }
+/// Keep the person's words and remove the wrapper around the request and any image tags.
+fn person_text(value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if is_codex_image_tag(value) {
+        return None;
+    }
+    if let Some(request) = codex_request(&strip_injected_blocks(value)) {
+        return words(&request).map(|text| std::borrow::Cow::Owned(text.into_owned()));
     }
     words(value)
-}
-
-/// Where Codex writes the text of a message.
-fn is_codex_text_path(path: &str) -> bool {
-    path == "/payload/message" || path.starts_with("/payload/content/")
 }
 
 /// Codex gives an attached image an item of the message of its own, between items holding
@@ -970,8 +842,7 @@ fn is_request_heading(line: &str) -> bool {
 /// are left, as when they sent only files.
 fn codex_wraps_request<F: FieldView>(fields: &[F]) -> bool {
     fields.iter().any(|field| {
-        is_human_text_path(field.path())
-            && is_codex_text_path(field.path())
+        is_message_text_path(field.path())
             && codex_request(&strip_injected_blocks(field.value())).is_some()
     })
 }
@@ -985,12 +856,8 @@ fn words(value: &str) -> Option<std::borrow::Cow<'_, str>> {
     match stripped {
         std::borrow::Cow::Borrowed(text) => Some(std::borrow::Cow::Borrowed(text)),
         std::borrow::Cow::Owned(text) => {
-            let opened = INJECTED_BLOCKS
-                .iter()
-                .any(|(open, _)| value.trim_start().starts_with(open));
-            let closed = INJECTED_BLOCKS
-                .iter()
-                .any(|(_, close)| value.trim_end().ends_with(close));
+            let opened = value.trim_start().starts_with(BROWSER_OPEN);
+            let closed = value.trim_end().ends_with(BROWSER_CLOSE);
             let mut kept = text.as_str();
             if opened {
                 kept = kept.trim_start_matches(['\r', '\n']);
@@ -1004,21 +871,17 @@ fn words(value: &str) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 fn strip_injected_blocks(value: &str) -> std::borrow::Cow<'_, str> {
-    if !INJECTED_BLOCKS.iter().any(|(open, _)| value.contains(open)) {
+    if !value.contains(BROWSER_OPEN) {
         return std::borrow::Cow::Borrowed(value);
     }
     let mut output = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some((at, close)) = INJECTED_BLOCKS
-        .iter()
-        .filter_map(|(open, close)| rest.find(open).map(|at| (at, *close)))
-        .min_by_key(|(at, _)| *at)
-    {
-        let Some(end) = rest[at..].find(close) else {
+    while let Some(at) = rest.find(BROWSER_OPEN) {
+        let Some(end) = rest[at..].find(BROWSER_CLOSE) else {
             break;
         };
         output.push_str(&rest[..at]);
-        rest = &rest[at + end + close.len()..];
+        rest = &rest[at + end + BROWSER_CLOSE.len()..];
     }
     output.push_str(rest);
     std::borrow::Cow::Owned(output)
@@ -1160,14 +1023,8 @@ fn is_envelope_container(segment: &str) -> bool {
 }
 
 fn is_embedded_history_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix('/') else {
-        return false;
-    };
-    let head = match rest.find('/') {
-        Some(index) => &rest[..index],
-        None => rest,
-    };
-    head.eq_ignore_ascii_case("replacement_history")
+    path.split('/')
+        .any(|part| key_matches(part, "replacementhistory"))
 }
 
 fn key_matches(value: &str, normalized: &str) -> bool {
@@ -1184,7 +1041,7 @@ fn key_matches(value: &str, normalized: &str) -> bool {
 }
 
 /// The record's type, from the first of these paths that holds one: Codex's `/payload/type`,
-/// the envelopes of other formats, then the top-level `/type` (Claude Code) and generic
+/// the envelopes of other formats, then the top-level `/type` and generic
 /// top-level names. A `type` nested deeper in the record never names the record.
 fn event_type_value<F: FieldView>(fields: &[F]) -> Option<String> {
     const PATHS: [&str; 7] = [
@@ -1212,16 +1069,39 @@ fn event_type_value<F: FieldView>(fields: &[F]) -> Option<String> {
 fn should_render_field<F: FieldView>(field: &F, meta: &RecordMeta) -> bool {
     let path = field.path().to_ascii_lowercase();
     let key = normalize_key(leaf(field.path()));
+    // Keep attachment bytes out of projections, including generic JSONL. The original
+    // record stays available by explicit raw lookup. Text and file names remain searchable.
+    if path.contains("/content/")
+        && (path.ends_with("/source/data") || path.ends_with("/input/content"))
+        || matches!(key.as_str(), "imagedata" | "filedata" | "b64json")
+        || (matches!(key.as_str(), "data" | "url" | "imageurl" | "fileurl")
+            && field
+                .value()
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:")))
+    {
+        return false;
+    }
     if is_noise_field(&path) && meta.event_kind != EventKind::Unknown {
         return false;
     }
     if carries_replacement_history(meta.event_type.as_deref()) {
         return path == "/payload/message"
             || (path.contains("/replacement_history/")
-                && matches!(key.as_str(), "role" | "text" | "message" | "turnid"));
+                && matches!(
+                    key.as_str(),
+                    "role"
+                        | "text"
+                        | "message"
+                        | "turnid"
+                        | "turn"
+                        | "sessionid"
+                        | "session"
+                        | "timestamp"
+                        | "callid"
+                ));
     }
-    // Model reasoning is not projected: Claude Code thinking blocks (text and signature) as
-    // Codex reasoning records are not. It stays in the original record.
+    // Keep private reasoning and signatures out of projected conversation text.
     if matches!(key.as_str(), "thinking" | "signature") && path.contains("/content/") {
         return false;
     }
@@ -1331,10 +1211,9 @@ fn is_noise_event(event_type: Option<&str>) -> bool {
     )
 }
 
-/// A record that marks a compaction: Claude Code's `compact_boundary`, Codex's `compacted`.
-/// Each compaction has exactly one.
+/// Each Codex compaction has one boundary record.
 pub fn is_compaction(event_type: &str) -> bool {
-    matches!(event_type, "compact_boundary" | "compacted")
+    event_type == "compacted"
 }
 
 /// Codex's compaction record, which carries the history kept after the compaction.
@@ -1372,6 +1251,7 @@ fn classify_event<F: FieldView>(
         return EventKind::Patch;
     }
     if event_type.contains("command")
+        || event_type == "local_shell_call"
         || event_type.contains("function_call")
         || event_type.contains("functioncall")
         || event_type.contains("tool_call")
@@ -1379,9 +1259,6 @@ fn classify_event<F: FieldView>(
         || event_type.contains("custom_tool_call")
     {
         return EventKind::Command;
-    }
-    if has_content_item_type(fields, "tool_result") {
-        return EventKind::Output;
     }
     if role == "user"
         || event_type == "user"
@@ -1438,6 +1315,7 @@ pub struct SourceRef {
     pub line: u64,
     pub byte_start: u64,
     pub byte_len: u64,
+    pub raw_hash: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1458,6 +1336,54 @@ pub struct RecoveryEvent {
     pub embedded_history: bool,
     pub sender: Sender,
     pub via: String,
+}
+
+impl RecoveryEvent {
+    fn message_text(&self) -> String {
+        if self.sender == Sender::Human {
+            return human_text_from_body(&self.body).0;
+        }
+        body_fields(&self.body)
+            .into_iter()
+            .filter_map(|(path, value)| {
+                (self.embedded_history || is_message_text_path(&path)).then_some(value)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Preserve both raw events, but count the two Codex representations as one message.
+    pub fn mirrors(&self, other: &Self) -> bool {
+        if self.embedded_history
+            || other.embedded_history
+            || self.session != other.session
+            || self.turn != other.turn
+            || self.timestamp != other.timestamp
+            || self.sender != other.sender
+            || self.kind != other.kind
+        {
+            return false;
+        }
+        let event_type = match self.kind {
+            EventKind::User => "user_message",
+            EventKind::Assistant => "agent_message",
+            _ => return false,
+        };
+        let a = self.event_type.as_str();
+        let b = other.event_type.as_str();
+        if !(a == "message" && b == event_type || b == "message" && a == event_type) {
+            return false;
+        }
+        let mine = self.message_text();
+        if !mine.trim().is_empty() {
+            return mine.trim() == other.message_text().trim();
+        }
+        if self.sender != Sender::Human {
+            return false;
+        }
+        let (text, images) = human_text_from_body(&other.body);
+        text.trim().is_empty() && images > 0 && images == human_text_from_body(&self.body).1
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1553,6 +1479,10 @@ impl RecoveryState {
     }
 
     fn accept_embedded(&mut self, event: RecoveryEvent) {
+        // Never infer the turn of a quoted message from the compaction that quoted it.
+        if event.turn.is_empty() {
+            return;
+        }
         let Some(recovery) = self.sessions.get_mut(&event.session) else {
             return;
         };
@@ -1595,23 +1525,47 @@ const MAX_RECOVERY_EVENTS: usize = 128;
 const MAX_RECOVERY_MESSAGES: usize = 32;
 
 fn add_recovery_category(current: &mut RecoverySnapshot, event: Arc<RecoveryEvent>) {
+    if event.embedded_history {
+        let messages = match event.kind {
+            EventKind::User => &current.users,
+            EventKind::Assistant => &current.assistants,
+            _ => return,
+        };
+        let text = event.message_text();
+        if messages.iter().any(|prior| {
+            (event.timestamp.is_empty()
+                || prior.timestamp.is_empty()
+                || event.timestamp == prior.timestamp)
+                && (event.call_id.is_empty()
+                    || prior.call_id.is_empty()
+                    || event.call_id == prior.call_id)
+                && text.trim() == prior.message_text().trim()
+        }) {
+            return;
+        }
+    }
     match event.kind {
         EventKind::User => {
+            if current.users.last().is_some_and(|last| event.mirrors(last)) {
+                return;
+            }
             current.users_seen += 1;
             current.users.push(event);
             trim_front(&mut current.users, MAX_RECOVERY_MESSAGES);
         }
         EventKind::Assistant => {
-            current.assistants_seen += 1;
-            current.assistants.push(Arc::clone(&event));
-            trim_front(&mut current.assistants, MAX_RECOVERY_MESSAGES);
-            if is_tool_call(event.kind, &event.event_type, &event.body) {
-                current.commands_seen += 1;
-                current.commands.push(event);
-                trim_front(&mut current.commands, MAX_RECOVERY_MESSAGES);
+            if current
+                .assistants
+                .last()
+                .is_some_and(|last| event.mirrors(last))
+            {
+                return;
             }
+            current.assistants_seen += 1;
+            current.assistants.push(event);
+            trim_front(&mut current.assistants, MAX_RECOVERY_MESSAGES);
         }
-        EventKind::Command if is_tool_call(event.kind, &event.event_type, &event.body) => {
+        EventKind::Command if is_tool_call(event.kind, &event.event_type) => {
             current.commands_seen += 1;
             current.commands.push(event);
             trim_front(&mut current.commands, MAX_RECOVERY_MESSAGES);
@@ -1626,16 +1580,9 @@ fn add_recovery_category(current: &mut RecoverySnapshot, event: Arc<RecoveryEven
     }
 }
 
-/// A request for a tool to run: a Claude Code assistant message with a `tool_use` item, or a
-/// Codex `*_call` record. Progress records (`exec_command_begin`, `_end`) are not calls.
-pub fn is_tool_call(kind: EventKind, event_type: &str, body: &str) -> bool {
-    match kind {
-        EventKind::Assistant => body_fields(body)
-            .iter()
-            .any(|(path, value)| value == "tool_use" && normalize_key(leaf(path)) == "type"),
-        EventKind::Command => event_type.ends_with("call"),
-        _ => false,
-    }
+/// A Codex call, excluding begin/end progress events.
+pub fn is_tool_call(kind: EventKind, event_type: &str) -> bool {
+    kind == EventKind::Command && event_type.ends_with("call")
 }
 
 fn trim_front<T>(values: &mut Vec<T>, limit: usize) {
@@ -1840,92 +1787,6 @@ mod tests {
     }
 
     #[test]
-    fn content_type_classifies_an_author_typed_record() {
-        let user = vec![
-            TestField {
-                path: "/type",
-                value: "user",
-            },
-            TestField {
-                path: "/message/role",
-                value: "user",
-            },
-            TestField {
-                path: "/message/content/0/type",
-                value: "text",
-            },
-            TestField {
-                path: "/message/content/0/text",
-                value: "fix the limiter",
-            },
-        ];
-        let meta = record_meta(&user);
-        assert_eq!(meta.event_kind, EventKind::User);
-        assert_eq!(meta.role.as_deref(), Some("user"));
-        assert!(select_body(&user, &meta, 300)
-            .body
-            .contains("fix the limiter"));
-
-        let assistant = vec![
-            TestField {
-                path: "/type",
-                value: "assistant",
-            },
-            TestField {
-                path: "/message/role",
-                value: "assistant",
-            },
-            TestField {
-                path: "/message/content/0/type",
-                value: "text",
-            },
-            TestField {
-                path: "/message/content/0/text",
-                value: "looking at it now",
-            },
-            TestField {
-                path: "/message/content/1/type",
-                value: "tool_use",
-            },
-            TestField {
-                path: "/message/content/1/input/command",
-                value: "grep -rn limiter src/",
-            },
-        ];
-        let meta = record_meta(&assistant);
-        assert_eq!(meta.event_kind, EventKind::Assistant);
-        assert_eq!(meta.role.as_deref(), Some("assistant"));
-        let body = select_body(&assistant, &meta, 300).body;
-        assert!(body.contains("looking at it now"));
-        assert!(body.contains("grep -rn limiter src/"));
-
-        let result = vec![
-            TestField {
-                path: "/type",
-                value: "user",
-            },
-            TestField {
-                path: "/message/role",
-                value: "user",
-            },
-            TestField {
-                path: "/message/content/0/type",
-                value: "tool_result",
-            },
-            TestField {
-                path: "/message/content/0/content",
-                value: "src/limiter.rs:12: burst window",
-            },
-        ];
-        let meta = record_meta(&result);
-        assert_eq!(
-            meta.event_kind,
-            EventKind::Output,
-            "a tool result filed under a user record is not something a person said"
-        );
-    }
-
-    #[test]
     fn command_arguments_survive_names_that_collide_with_identity_fields() {
         let fields = vec![
             TestField {
@@ -2032,37 +1893,6 @@ mod tests {
 
         let a_again = machine.apply("fallback", user("a"), "a asks again".to_string(), 400);
         assert_eq!(turn(&a_again), super::derived_turn_id(400));
-    }
-
-    #[test]
-    fn reply_with_tool_call_is_recovered_in_both_categories() {
-        let mut state = RecoveryState::default();
-        let mut reply = recovery_event(0, "turn@0", EventKind::Assistant);
-        reply.body = encoded(&[
-            ("/message/content/0/type", "text"),
-            ("/message/content/0/text", "on it"),
-            ("/message/content/1/type", "tool_use"),
-            ("/message/content/1/input/command", "ls -la"),
-        ]);
-        state.accept(reply, Vec::new());
-
-        let current = state.current().expect("current turn");
-        assert_eq!(current.assistants.len(), 1);
-        assert_eq!(
-            current.commands.len(),
-            1,
-            "a format that files the call inside the reply still ran a command"
-        );
-
-        let mut plain = recovery_event(1, "turn@0", EventKind::Assistant);
-        plain.body = encoded(&[
-            ("/message/content/0/type", "text"),
-            ("/message/content/0/text", "done"),
-        ]);
-        state.accept(plain, Vec::new());
-        let current = state.current().expect("current turn");
-        assert_eq!(current.assistants.len(), 2);
-        assert_eq!(current.commands.len(), 1);
     }
 
     #[test]
@@ -2173,14 +2003,6 @@ mod tests {
         assert_eq!(state.current().expect("current").commands.len(), 1);
     }
 
-    fn encoded(pairs: &[(&str, &str)]) -> String {
-        let mut body = String::new();
-        for (path, value) in pairs {
-            crate::format::push_field(&mut body, path, value);
-        }
-        body
-    }
-
     fn classified(
         origin: super::SourceOrigin,
         pairs: &[(&'static str, &'static str)],
@@ -2193,180 +2015,6 @@ mod tests {
         super::classify_sender(origin, &fields, &mut meta);
         let body = select_body(&fields, &meta, 300).body;
         (meta.sender, meta.via, meta.event_kind, body)
-    }
-
-    #[test]
-    fn the_brief_a_desktop_session_starts_with_is_an_agents() {
-        use super::{Sender, SourceOrigin::ClaudeMain};
-        let turn = |origin: &'static str, entrypoint: &'static str, text: &'static str| {
-            vec![
-                ("/type", "user"),
-                ("/entrypoint", entrypoint),
-                ("/turnOrigin", origin),
-                ("/message/role", "user"),
-                ("/message/content", text),
-            ]
-        };
-        let brief = "Background (from the session that started this one):\nThe person maintains Ebira.\n\nTask:\nFix it.";
-        let (sender, via, kind, _) = classified(ClaudeMain, &turn("sdk", "claude-desktop", brief));
-        assert_eq!(
-            (sender, via.as_str(), kind),
-            (Sender::Agent, "session_brief", EventKind::User)
-        );
-        let (sender, via, _, _) =
-            classified(ClaudeMain, &turn("human", "claude-desktop", "直して"));
-        assert_eq!((sender, via.as_str()), (Sender::Human, "typed"));
-        let (sender, _, _, _) = classified(
-            ClaudeMain,
-            &turn(
-                "sdk",
-                "claude-desktop",
-                "<task-notification>done</task-notification>",
-            ),
-        );
-        assert_eq!(sender, Sender::System, "a notice stays the app's");
-        let (sender, via, _, _) = classified(
-            ClaudeMain,
-            &turn(
-                "sdk",
-                "claude-desktop",
-                "<side-sessions-event>None of the sessions you started is working now.</side-sessions-event>",
-            ),
-        );
-        assert_eq!(
-            (sender, via.as_str()),
-            (Sender::System, "notification"),
-            "a notice in a tag the app writes"
-        );
-        let (sender, _, _, _) = classified(
-            ClaudeMain,
-            &turn("human", "claude-desktop", "<p>tag</p> 見て"),
-        );
-        assert_eq!(sender, Sender::Human, "the person may open with a tag too");
-        let (sender, _, _, _) = classified(ClaudeMain, &turn("sdk", "cli", "fix it"));
-        assert_eq!(
-            sender,
-            Sender::Human,
-            "only Claude Desktop is known to open a session with another's brief"
-        );
-    }
-
-    #[test]
-    fn claude_records_name_who_sent_them() {
-        use super::{Sender, SourceOrigin::*};
-        let user = |text: &'static str| {
-            vec![
-                ("/type", "user"),
-                ("/message/role", "user"),
-                ("/message/content/0/type", "text"),
-                ("/message/content/0/text", text),
-            ]
-        };
-        let (sender, via, kind, body) = classified(
-            ClaudeMain,
-            &user("<system-reminder>context</system-reminder>\nplease fix it"),
-        );
-        assert_eq!(
-            (sender, via.as_str(), kind),
-            (Sender::Human, "typed", EventKind::User)
-        );
-        assert_eq!(super::human_text_from_body(&body).0, "please fix it");
-
-        let (sender, via, ..) = classified(
-            ClaudeMain,
-            &user("<system-reminder>only context</system-reminder>"),
-        );
-        assert_eq!((sender, via.as_str()), (Sender::System, "injected"));
-        let (sender, via, ..) = classified(
-            ClaudeMain,
-            &user("<task-notification><task-id>b1</task-id>"),
-        );
-        assert_eq!((sender, via.as_str()), (Sender::System, "notification"));
-        let (sender, via, ..) =
-            classified(ClaudeMain, &user("<command-name>/compact</command-name>"));
-        assert_eq!((sender, via.as_str()), (Sender::Human, "slash_command"));
-        // Claude Code marks the person stopping the agent, in words of its own.
-        for marker in [
-            "[Request interrupted by user]",
-            "[Request interrupted by user for tool use]",
-        ] {
-            let (sender, via, ..) = classified(ClaudeMain, &user(marker));
-            assert_eq!((sender, via.as_str()), (Sender::System, "interrupted"));
-        }
-        let (sender, ..) = classified(
-            ClaudeMain,
-            &user("[Request interrupted by user] is what it said"),
-        );
-        assert_eq!(
-            sender,
-            Sender::Human,
-            "words around the mark are the person's"
-        );
-        let (sender, via, ..) = classified(ClaudeSubagent, &user("Survey the code base"));
-        assert_eq!((sender, via.as_str()), (Sender::Agent, "subagent_prompt"));
-
-        let (sender, via, kind, _) = classified(
-            ClaudeMain,
-            &[
-                ("/type", "user"),
-                ("/isCompactSummary", "true"),
-                ("/message/role", "user"),
-                ("/message/content", "This session is being continued"),
-            ],
-        );
-        assert_eq!(
-            (sender, via.as_str(), kind),
-            (Sender::Summary, "compact_summary", EventKind::Summary)
-        );
-        let (sender, via, ..) = classified(
-            ClaudeMain,
-            &[
-                ("/type", "user"),
-                ("/message/role", "user"),
-                ("/message/content/0/type", "tool_result"),
-                ("/message/content/0/content", "ls output"),
-            ],
-        );
-        assert_eq!((sender, via.as_str()), (Sender::System, "tool_result"));
-        let (sender, via, ..) = classified(
-            ClaudeMain,
-            &[
-                ("/type", "user"),
-                ("/isMeta", "true"),
-                ("/message/role", "user"),
-                ("/message/content/0/type", "text"),
-                ("/message/content/0/text", "Base directory for this skill"),
-            ],
-        );
-        assert_eq!((sender, via.as_str()), (Sender::System, "meta"));
-
-        let queued = |prompt: &'static str| {
-            vec![
-                ("/attachment/type", "queued_command"),
-                ("/attachment/prompt", prompt),
-                ("/type", "attachment"),
-            ]
-        };
-        let (sender, via, kind, body) = classified(ClaudeMain, &queued("stop and report"));
-        assert_eq!(
-            (sender, via.as_str(), kind),
-            (Sender::Human, "queued", EventKind::User)
-        );
-        assert_eq!(super::human_text_from_body(&body).0, "stop and report");
-        let (sender, via, kind, _) =
-            classified(ClaudeMain, &queued("<task-notification><status>completed"));
-        assert_eq!(
-            (sender, via.as_str(), kind),
-            (Sender::System, "notification", EventKind::User)
-        );
-
-        let fields = [("/type", "system"), ("/subtype", "compact_boundary")]
-            .iter()
-            .map(|(path, value)| TestField { path, value })
-            .collect::<Vec<_>>();
-        let mut meta = record_meta(&fields);
-        super::classify_sender(ClaudeMain, &fields, &mut meta);
-        assert_eq!(meta.event_type.as_deref(), Some("compact_boundary"));
     }
 
     #[test]
@@ -2428,14 +2076,6 @@ mod tests {
             let (sender, via, ..) = classified(CodexThread, &user(text));
             assert_eq!((sender, via.as_str()), (expected, expected_via), "{text}");
         }
-        let (sender, via, kind, _) = classified(
-            CodexThread,
-            &user("This session is being continued from a previous conversation that ran out"),
-        );
-        assert_eq!(
-            (sender, via.as_str(), kind),
-            (Sender::Summary, "compact_summary", EventKind::Summary)
-        );
         let (sender, via, ..) = classified(CodexChild, &user("audit the parser"));
         assert_eq!((sender, via.as_str()), (Sender::Agent, "codex_child"));
         let (sender, via, ..) = classified(CodexExec, &user("Answer in one line"));
@@ -2456,17 +2096,21 @@ mod tests {
     #[test]
     fn person_body_reads_back_exactly() {
         let (_, _, _, body) = classified(
-            super::SourceOrigin::ClaudeMain,
+            super::SourceOrigin::CodexThread,
             &[
-                ("/type", "user"),
-                ("/message/role", "user"),
-                ("/message/content/0/type", "text"),
+                ("/type", "response_item"),
+                ("/payload/type", "message"),
+                ("/payload/role", "user"),
+                ("/payload/content/0/type", "input_text"),
                 (
-                    "/message/content/0/text",
+                    "/payload/content/0/text",
                     "line one\n/looks/like\ta path\nline three",
                 ),
-                ("/message/content/1/type", "image"),
-                ("/message/content/1/source/data", "iVBORw0KGgo="),
+                ("/payload/content/1/type", "input_image"),
+                (
+                    "/payload/content/1/image_url",
+                    "data:image/png;base64,iVBORw0KGgo=",
+                ),
             ],
         );
         let (text, images) = super::human_text_from_body(&body);
@@ -2580,6 +2224,7 @@ mod tests {
                 line: index + 1,
                 byte_start: index * 10,
                 byte_len: 10,
+                raw_hash: 0,
             },
             session: "session".to_string(),
             turn: turn.to_string(),
@@ -2602,146 +2247,13 @@ mod tests {
     /// how representative records are classified and projected changes with any change to
     /// those rules. When it does, increase `corpus::RULES_VERSION` and record the new pair
     /// here: the next sync then rebuilds every corpus made under the old rules.
-    const RULES_FINGERPRINT: (&str, u64, &str) = ("8", 8, "9d482272465d8055");
+    const RULES_FINGERPRINT: (&str, u64, &str) = ("9", 10, "478306002812a93a");
 
     #[test]
     fn reading_rules_are_versioned() {
         use super::SourceOrigin::{self, *};
         let long_output: &'static str = Box::leak("x".repeat(400).into_boxed_str());
         let records: Vec<(SourceOrigin, Vec<(&'static str, &'static str)>)> = vec![
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content", "please fix it"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/entrypoint", "claude-desktop"),
-                    ("/turnOrigin", "sdk"),
-                    ("/message/role", "user"),
-                    ("/message/content", "Background (from the session that started this one):"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/entrypoint", "claude-desktop"),
-                    ("/turnOrigin", "sdk"),
-                    ("/message/role", "user"),
-                    (
-                        "/message/content",
-                        "<side-sessions-event>None of the sessions you started is working now.",
-                    ),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content/0/type", "text"),
-                    (
-                        "/message/content/0/text",
-                        "<system-reminder>context</system-reminder>\n    keep this indent\n",
-                    ),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content/0/type", "image"),
-                    ("/message/content/0/source/type", "base64"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content/0/type", "tool_result"),
-                    ("/message/content/0/content", "a.txt"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/isCompactSummary", "true"),
-                    ("/message/role", "user"),
-                    (
-                        "/message/content",
-                        "This session is being continued from a previous conversation",
-                    ),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    (
-                        "/message/content",
-                        "<task-notification>done</task-notification>",
-                    ),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "attachment"),
-                    ("/attachment/type", "queued_command"),
-                    ("/attachment/prompt", "also check the docs"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content", "<command-name>/review</command-name>"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/isMeta", "true"),
-                    ("/message/role", "user"),
-                    ("/message/content", "Caveat"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "assistant"),
-                    ("/message/role", "assistant"),
-                    ("/message/content/0/type", "text"),
-                    ("/message/content/0/text", "on it"),
-                    ("/message/content/1/type", "tool_use"),
-                    ("/message/content/1/name", "Bash"),
-                    ("/message/content/1/input/command", "ls"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![("/type", "system"), ("/subtype", "compact_boundary")],
-            ),
-            (
-                ClaudeSubagent,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content", "Survey the parser"),
-                ],
-            ),
             (
                 CodexThread,
                 vec![
@@ -2776,6 +2288,15 @@ mod tests {
                     ("/payload/role", "user"),
                     ("/payload/content/0/type", "input_image"),
                     ("/payload/content/0/image_url", "data:image/png;base64,AAAA"),
+                ],
+            ),
+            (
+                CodexThread,
+                vec![
+                    ("/type", "event_msg"),
+                    ("/payload/type", "user_message"),
+                    ("/payload/message", ""),
+                    ("/payload/images/0", "data:image/png;base64,AAAA"),
                 ],
             ),
             (
@@ -2825,55 +2346,13 @@ mod tests {
                 ],
             ),
             (
-                ClaudeMain,
-                vec![
-                    ("/type", "assistant"),
-                    ("/message/role", "assistant"),
-                    ("/message/content/0/type", "thinking"),
-                    ("/message/content/0/thinking", "weighing two options"),
-                    ("/message/content/0/signature", "c2lnbmF0dXJl"),
-                    ("/message/content/1/type", "text"),
-                    ("/message/content/1/text", "chose the first"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "attachment"),
-                    ("/attachment/type", "queued_command"),
-                    (
-                        "/attachment/prompt",
-                        "<task-notification>done</task-notification>",
-                    ),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/message/content/0/type", "text"),
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content/0/text", "a nested type comes first"),
-                ],
-            ),
-            (
-                ClaudeMain,
-                vec![
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content/0/type", "text"),
-                    (
-                        "/message/content/0/text",
-                        "[Request interrupted by user for tool use]",
-                    ),
-                ],
-            ),
-            (
                 CodexThread,
                 vec![
                     ("/type", "compacted"),
                     ("/payload/message", "Summary of the work so far"),
                     ("/payload/replacement_history/0/role", "user"),
+                    ("/payload/replacement_history/0/session_id", "archived"),
+                    ("/payload/replacement_history/0/turn_id", "old"),
                     (
                         "/payload/replacement_history/0/content/0/text",
                         "kept request",
@@ -2936,6 +2415,22 @@ mod tests {
                 Generic,
                 vec![("/type", "note"), ("/text", "a format without senders")],
             ),
+            (
+                Generic,
+                vec![
+                    ("/type", "note"),
+                    ("/message/content/0/source/data", "attachment bytes"),
+                    ("/message/content/1/text", "visible text"),
+                ],
+            ),
+            (
+                CodexThread,
+                vec![
+                    ("/type", "response_item"),
+                    ("/payload/type", "local_shell_call"),
+                    ("/payload/action/command/0", "ls"),
+                ],
+            ),
         ];
         let mut lines = Vec::new();
         for (origin, pairs) in &records {
@@ -2949,41 +2444,28 @@ mod tests {
             ));
         }
         // Native question replies depend on a preceding call, including across syncs.
-        for (origin, records) in [
-            (
-                ClaudeMain,
-                [
-                    r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ask","name":"AskUserQuestion","input":{"questions":[{"question":"Which?"}]}}]}}"#,
-                    r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ask","content":"AUTOMATIC_RENDERER"}]},"toolUseResult":{"answers":{"Which?":"First"}}}"#,
-                ],
-            ),
-            (
-                CodexThread,
-                [
-                    r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask","arguments":"{\"questions\":[{\"id\":\"q\"}]}"}}"#,
-                    r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"ask","output":"{\"answers\":{\"q\":{\"answers\":[\"First\"]}}}"}}"#,
-                ],
-            ),
+        let origin = CodexThread;
+        let mut questions = crate::questions::QuestionTracker::default();
+        for record in [
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask","arguments":"{\"questions\":[{\"id\":\"q\"}]}"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"ask","output":"{\"answers\":{\"q\":{\"answers\":[\"First\"]}}}"}}"#,
         ] {
-            let mut questions = crate::questions::QuestionTracker::default();
-            for record in records {
-                let fields = crate::jsonl::parse_record(record.as_bytes(), 0).unwrap();
-                let mut meta = record_meta(&fields);
-                super::classify_sender(origin, &fields, &mut meta);
-                let body = questions
-                    .project(origin, &fields, &mut meta)
-                    .unwrap_or_else(|| select_body(&fields, &meta, 300))
-                    .body;
-                lines.push(format!(
-                    "{}|{}|{}|{}|{}\n",
-                    meta.sender.as_str(),
-                    meta.via,
-                    meta.event_kind.as_str(),
-                    meta.call_id.as_deref().unwrap_or(""),
-                    body
-                ));
-                questions = crate::questions::QuestionTracker::decode(&questions.encode()).unwrap();
-            }
+            let fields = crate::jsonl::parse_record(record.as_bytes(), 0).unwrap();
+            let mut meta = record_meta(&fields);
+            super::classify_sender(origin, &fields, &mut meta);
+            let body = questions
+                .project(origin, &fields, &mut meta)
+                .unwrap_or_else(|| select_body(&fields, &meta, 300))
+                .body;
+            lines.push(format!(
+                "{}|{}|{}|{}|{}\n",
+                meta.sender.as_str(),
+                meta.via,
+                meta.event_kind.as_str(),
+                meta.call_id.as_deref().unwrap_or(""),
+                body
+            ));
+            questions = crate::questions::QuestionTracker::decode(&questions.encode()).unwrap();
         }
         // Turns tell the copy of an imported conversation from the thread's own records.
         for event in ingest_codex(&CODEX_IMPORT) {
@@ -3184,16 +2666,6 @@ mod tests {
             let text: &'static str = text;
             assert_eq!(codex_message(&[text], false).2, text);
         }
-        // Nor is it in a Claude Code log.
-        let (_, _, _, body) = classified(
-            super::SourceOrigin::ClaudeMain,
-            &[
-                ("/type", "user"),
-                ("/message/role", "user"),
-                ("/message/content", "## My request:\nfoo"),
-            ],
-        );
-        assert_eq!(super::human_text_from_body(&body).0, "## My request:\nfoo");
     }
 
     #[test]
@@ -3207,34 +2679,24 @@ mod tests {
 
     #[test]
     fn the_persons_text_is_kept_as_sent() {
-        use super::SourceOrigin::{ClaudeMain, CodexThread};
-        let claude = |text: &'static str| {
-            let (_, _, _, body) = classified(
-                ClaudeMain,
-                &[
-                    ("/type", "user"),
-                    ("/message/role", "user"),
-                    ("/message/content", text),
-                ],
-            );
-            super::human_text_from_body(&body).0
-        };
-        assert_eq!(claude("    let x = 1;\n"), "    let x = 1;\n");
+        use super::SourceOrigin::CodexThread;
+        let message = |text: &'static str| codex_message(&[text], false).2;
+        assert_eq!(message("    let x = 1;\n"), "    let x = 1;\n");
         assert_eq!(
-            claude("\n\nfirst line\n  second\n"),
+            message("\n\nfirst line\n  second\n"),
             "\n\nfirst line\n  second\n"
         );
         assert_eq!(
-            claude("<system-reminder>context</system-reminder>\n  indented request"),
+            message("<in-app-browser-context>context</in-app-browser-context>\n  indented request"),
             "  indented request",
             "a leading block takes the line break after it, not the person's indentation"
         );
         assert_eq!(
-            claude("keep the colors\n\n<system-reminder>context</system-reminder>"),
+            message("keep the colors\n\n<in-app-browser-context>context</in-app-browser-context>"),
             "keep the colors"
         );
         assert_eq!(
-            claude("before\n<system-reminder>context</system-reminder>\nafter"),
+            message("before\n<in-app-browser-context>context</in-app-browser-context>\nafter"),
             "before\n\nafter"
         );
         let (_, _, _, body) = classified(
@@ -3257,7 +2719,7 @@ mod tests {
     fn a_records_type_comes_from_fixed_paths_not_from_key_order() {
         let fields = [
             TestField {
-                path: "/message/content/0/type",
+                path: "/content/0/type",
                 value: "text",
             },
             TestField {
@@ -3306,26 +2768,21 @@ mod tests {
             (sender, via.as_str(), kind),
             (Sender::System, "compact_boundary", EventKind::Unknown)
         );
-        assert!(super::is_compaction("compacted") && super::is_compaction("compact_boundary"));
+        assert!(super::is_compaction("compacted"));
         assert!(!super::is_compaction("context_compacted"));
     }
 
     #[test]
     fn model_reasoning_is_not_projected() {
-        use super::SourceOrigin::ClaudeMain;
         let (_, _, _, body) = classified(
-            ClaudeMain,
+            super::SourceOrigin::CodexThread,
             &[
-                ("/type", "assistant"),
-                ("/message/role", "assistant"),
-                ("/message/content/0/type", "thinking"),
-                ("/message/content/0/thinking", "weighing two options"),
-                ("/message/content/0/signature", "c2lnbmF0dXJl"),
-                ("/message/content/1/type", "text"),
-                ("/message/content/1/text", "chose the first"),
+                ("/type", "response_item"),
+                ("/payload/type", "reasoning"),
+                ("/payload/summary/0/text", "weighing two options"),
+                ("/payload/encrypted_content", "c2lnbmF0dXJl"),
             ],
         );
-        assert!(body.contains("chose the first"), "{body}");
         assert!(
             !body.contains("weighing") && !body.contains("c2lnbmF0dXJl"),
             "{body}"

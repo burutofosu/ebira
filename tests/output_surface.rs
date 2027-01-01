@@ -27,7 +27,6 @@ fn ebira_with_home(home: &Path) -> Command {
     command
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS");
     command
@@ -597,15 +596,19 @@ fn cli_uses_default_corpus_and_lists_valid_options() {
         format!("ebira {}", env!("CARGO_PKG_VERSION"))
     );
     let overview = run(&[]);
-    for command in [
-        "sync", "status", "said", "resume", "search", "history", "timeline", "context", "follow",
-        "commits", "import",
-    ] {
-        assert!(
-            overview.contains(&format!("\n  {command} ")),
-            "the overview lists {command}: {overview}"
-        );
-    }
+    assert_eq!(overview, run(&["help"]));
+    let commands: Vec<_> = overview
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "sync", "status", "sessions", "said", "resume", "search", "history", "timeline",
+            "context", "follow", "commits", "import",
+        ]
+    );
     let unknown = run_failure(&["corpus", "--source", "x"]);
     assert!(
         unknown.contains("unknown command: corpus; run `ebira help`"),
@@ -886,23 +889,23 @@ fn first_sync_reads_the_default_transcript_directories() {
     ));
     let _ = std::fs::remove_dir_all(&root);
     let home = root.join("home");
-    let claude = home.join(".claude").join("projects").join("-work");
+    let archived = home.join(".codex").join("archived_sessions");
     let codex = home
         .join(".codex")
         .join("sessions")
         .join("2026")
         .join("08")
         .join("16");
-    std::fs::create_dir_all(&claude).expect("create Claude Code transcript directory");
+    std::fs::create_dir_all(&archived).expect("create archived session directory");
     std::fs::create_dir_all(&codex).expect("create Codex session directory");
     std::fs::write(
-        claude.join("s-claude.jsonl"),
+        archived.join("rollout-2026-08-16T00-00-00-archived.jsonl"),
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"default claude marker"},"sessionId":"s-claude","uuid":"u1","timestamp":"2026-08-16T00:00:00Z","cwd":"/work"}"#,
+            r#"{"timestamp":"2026-08-16T00:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"archived session marker"}}"#,
             "\n"
         ),
     )
-    .expect("write Claude Code transcript");
+    .expect("write archived rollout");
     std::fs::write(
         codex.join("rollout-2026-08-16T00-00-00-s-codex.jsonl"),
         concat!(
@@ -932,10 +935,10 @@ fn first_sync_reads_the_default_transcript_directories() {
     let first = run_home(&["sync", "--corpus", corpus]);
     assert!(
         first.contains("\"sources_seen\":2")
-            && first.contains(".claude")
+            && first.contains("archived_sessions")
             && first.contains(".codex")
             && !first.contains("\"detected_sources\":[]"),
-        "the first sync finds both agents' transcripts: {first}"
+        "the first sync finds both active and archived sessions: {first}"
     );
     let again = run_home(&["sync", "--corpus", corpus]);
     assert!(
@@ -944,7 +947,7 @@ fn first_sync_reads_the_default_transcript_directories() {
     );
     let said = run_home(&["said", "--corpus", corpus]);
     assert!(
-        said.contains("default claude marker")
+        said.contains("archived session marker")
             && said.contains("default codex marker")
             && said.contains("\"total_messages\":2"),
         "both transcripts were read as the person's messages: {said}"
@@ -962,31 +965,188 @@ fn copied_transcripts_are_recognised_by_their_records() {
     let copies = root.join("copies-from-another-computer");
     std::fs::create_dir_all(&copies).expect("create copy directory");
     std::fs::write(
-        copies.join("claude-session.jsonl"),
+        copies.join("copy.jsonl"),
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"<task-notification>done</task-notification>"},"sessionId":"c1","uuid":"u1","timestamp":"2026-08-16T00:00:00Z"}"#,
+            r#"{"type":"response_item","timestamp":"2026-08-16T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>injected</environment_context>"}]}}"#,
             "\n",
-            r#"{"type":"user","message":{"role":"user","content":"copied claude words"},"sessionId":"c1","uuid":"u2","timestamp":"2026-08-16T00:00:01Z"}"#,
+            r#"{"type":"event_msg","timestamp":"2026-08-16T00:00:01Z","payload":{"type":"user_message","message":"copied codex words"}}"#,
             "\n"
         ),
     )
-    .expect("write copied Claude Code transcript");
+    .expect("write copied rollout");
+    std::fs::write(
+        copies.join("unknown.jsonl"),
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"unattributed words"},"sessionId":"s","uuid":"u"}"#,
+            "\n"
+        ),
+    )
+    .expect("write a log with no Codex metadata");
     let corpus = root.join("corpus");
+    let corpus = corpus.to_str().expect("utf-8 path");
     run(&[
         "sync",
         "--source",
         copies.to_str().expect("utf-8 path"),
         "--corpus",
-        corpus.to_str().expect("utf-8 path"),
+        corpus,
     ]);
-    let said = run(&["said", "--corpus", corpus.to_str().expect("utf-8 path")]);
+    let said = run(&["said", "--corpus", corpus]);
     assert!(
-        said.contains("copied claude words")
-            && !said.contains("task-notification")
-            && said.contains("\"source_id\":\"claude-"),
-        "a transcript outside .claude is still read as Claude Code: {said}"
+        said.contains("copied codex words")
+            && !said.contains("unattributed words")
+            && !said.contains("environment_context")
+            && said.contains("\"source_id\":\"codex-"),
+        "a rollout outside .codex is still read as Codex: {said}"
+    );
+    let unknown = run(&[
+        "search",
+        "--corpus",
+        corpus,
+        "--query",
+        "unattributed words",
+    ]);
+    assert!(
+        unknown.contains("\"source_id\":\"other-") && unknown.contains("\"sender\":\"unknown\""),
+        "unrecognised JSONL stays searchable without assuming who wrote its messages: {unknown}"
+    );
+    let other = run(&["sessions", "--corpus", corpus, "--all", "--app", "other"]);
+    assert!(
+        other.contains("\"total_sessions\":1")
+            && other.contains("\"person_messages\":0")
+            && other.contains("\"sources\":[\"other-"),
+        "only the unidentified log belongs to the other group: {other}"
     );
     std::fs::remove_dir_all(root).expect("remove temp directory");
+}
+
+fn mark_other_as_retired(corpus: &str) {
+    // Simulate an older catalog, including an outstanding request in a retired format.
+    let path = Path::new(corpus).join("sources.tsv");
+    let catalog = std::fs::read_to_string(&path).unwrap();
+    let mut old = String::new();
+    for line in catalog.lines() {
+        if line.starts_with("other-") {
+            let mut columns: Vec<_> = line.split('\t').collect();
+            columns[1] = "retired";
+            columns[20] = "retired%09call%09key";
+            old.push_str(&columns.join("\t"));
+        } else {
+            old.push_str(line);
+        }
+        old.push('\n');
+    }
+    std::fs::write(&path, old).unwrap();
+    rewrite_catalog_header(corpus, |header| {
+        format!("{}\trules=0", header.split("\trules=").next().unwrap())
+    });
+}
+
+#[test]
+fn upgrades_do_not_switch_a_private_corpus_to_the_default_directories() {
+    let fixture = Fixture::new("retired-only");
+    let corpus = fixture.corpus();
+    let defaults = fixture.root.join(".codex/sessions");
+    std::fs::create_dir_all(&defaults).unwrap();
+    std::fs::copy(
+        "examples/codex-session.jsonl",
+        defaults.join("unrelated.jsonl"),
+    )
+    .unwrap();
+    let catalog = Path::new(&corpus).join("sources.tsv");
+    mark_other_as_retired(&corpus);
+    assert!(run(&["status", "--corpus", &corpus]).contains("\"rules_current\":false"));
+    for command in ["said", "sessions", "search", "resume", "timeline"] {
+        assert!(run_failure(&[command, "--corpus", &corpus]).contains("ebira sync"));
+    }
+    for format in [9, 8, 7] {
+        if format < 9 {
+            let old = std::fs::read_to_string(&catalog)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    line.replace(&format!("v={}", format + 1), &format!("v={format}"))
+                        .split('\t')
+                        .take(if format == 8 { 21 } else { 20 })
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&catalog, old + "\n").unwrap();
+        }
+        let before = std::fs::read(&catalog).unwrap();
+        let output = ebira_with_home(&fixture.root)
+            .args(["sync", "--corpus", &corpus])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "format {format} imported unrelated logs"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--source"));
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+    }
+    let chosen = run(&[
+        "sync",
+        "--corpus",
+        &corpus,
+        "--source",
+        "examples/codex-session.jsonl",
+    ]);
+    assert!(chosen.contains("\"sources_seen\":1"), "{chosen}");
+    assert!(run(&["said", "--corpus", &corpus]).contains("4xx"));
+    assert!(fixture.root.join("log.jsonl").is_file());
+}
+
+#[test]
+fn sync_drops_roots_exclusive_to_retired_apps_without_touching_their_logs() {
+    let root = std::env::temp_dir().join(format!("ebira-upgrade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let retired = root.join("old-logs");
+    let copy = retired.join("copy.jsonl");
+    std::fs::create_dir_all(&retired).unwrap();
+    let contents = "{\"type\":\"note\",\"text\":\"private note\"}\n";
+    std::fs::write(&copy, contents).unwrap();
+    let dir = root.join("corpus");
+    let corpus = dir.to_str().unwrap();
+    let other = retired.to_str().unwrap();
+    run(&[
+        "sync",
+        "--corpus",
+        corpus,
+        "--source",
+        other,
+        "--source",
+        "examples/codex-session.jsonl",
+    ]);
+    mark_other_as_retired(corpus);
+
+    // Interrupt the upgrade between writing the segments and committing the catalog.
+    let timeline = dir.join("timeline.tsv");
+    std::fs::remove_file(&timeline).unwrap();
+    std::fs::create_dir(&timeline).unwrap();
+    run_failure(&["sync", "--corpus", corpus]);
+    std::fs::remove_dir(&timeline).unwrap();
+    assert!(run_failure(&["said", "--corpus", corpus]).contains("ebira sync"));
+    let synced = run(&["sync", "--corpus", corpus]);
+    assert!(synced.contains("\"sources_seen\":1"), "{synced}");
+    assert!(run(&["said", "--corpus", corpus]).contains("4xx"));
+    assert!(!std::fs::read_to_string(dir.join("source-inputs.tsv"))
+        .unwrap()
+        .contains("old-logs"));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), contents);
+    let explicit = run(&["sync", "--corpus", corpus, "--source", other]);
+    assert!(explicit.contains("\"sources_seen\":2"), "{explicit}");
+    for command in ["sessions", "said"] {
+        let failure = ebira()
+            .args([command, "--corpus", corpus, "--app", "retired"])
+            .output()
+            .unwrap();
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("--app must be codex|other"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn rewrite_catalog_header(corpus: &str, edit: impl Fn(&str) -> String) {
@@ -1040,24 +1200,25 @@ fn sync_rebuilds_a_corpus_made_under_other_reading_rules() {
 fn sync_rebuilds_a_corpus_written_in_another_format() {
     let fixture = Fixture::new("format-version");
     let corpus = fixture.corpus();
-    rewrite_catalog_header(&corpus, |header| {
-        header
-            .split('\t')
-            .map(|part| {
-                if part.starts_with("v=") {
-                    "v=0".to_string()
-                } else {
-                    part.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\t")
-    });
-    // Format 6 kept its segments in `corpus/`; a rebuild clears what an older format left.
+    let path = Path::new(&corpus).join("sources.tsv");
+    let old = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            line.replace("v=9", "v=8")
+                .split('\t')
+                .take(21)
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(path, old + "\n").unwrap();
+    // Unregistered files under the former storage layout must be preserved.
     let legacy = Path::new(&corpus).join("corpus");
     std::fs::create_dir_all(&legacy).expect("create legacy segment directory");
     std::fs::write(
-        legacy.join("claude-0000000000000000.corpus"),
+        legacy.join("codex-0000000000000000.corpus"),
         "old segment\n",
     )
     .expect("write legacy segment");
@@ -1071,7 +1232,10 @@ fn sync_rebuilds_a_corpus_written_in_another_format() {
         rebuilt.contains("\"rebuild_cause\":\"format_changed\""),
         "{rebuilt}"
     );
-    assert!(!legacy.exists(), "the legacy segment directory is gone");
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("codex-0000000000000000.corpus")).unwrap(),
+        "old segment\n"
+    );
     let found = run(&["search", "--corpus", &corpus, "--query", "surface probe"]);
     assert!(found.contains("\"total_candidates\":1"), "{found}");
 }
@@ -1272,12 +1436,12 @@ fn a_log_gets_its_source_id_once_it_holds_a_record() {
     let empty = run(&["status", "--corpus", corpus]);
     assert!(
         empty.contains("\"sources\":0"),
-        "an empty log outside .claude and .codex is not registered yet: {empty}"
+        "an empty log outside .codex is not registered yet: {empty}"
     );
     std::fs::write(
         &log,
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"first words"},"sessionId":"s1","uuid":"u1","timestamp":"2026-08-16T00:00:00Z"}"#,
+            r#"{"type":"event_msg","timestamp":"2026-08-16T00:00:00Z","payload":{"type":"user_message","message":"first words"}}"#,
             "\n"
         ),
     )
@@ -1286,8 +1450,8 @@ fn a_log_gets_its_source_id_once_it_holds_a_record() {
     let said = run(&["said", "--corpus", corpus]);
     assert!(
         said.contains("first words")
-            && said.contains("\"source_id\":\"claude-")
-            && said.contains("\"app\":\"claude\""),
+            && said.contains("\"source_id\":\"codex-")
+            && said.contains("\"app\":\"codex\""),
         "{said}"
     );
     std::fs::remove_dir_all(root).expect("remove temp directory");
@@ -1578,4 +1742,286 @@ fn a_replaced_log_is_not_read_through_old_references() {
             && raw.contains("\"action\":\"sync\""),
         "a raw search does not pair old headers with a replaced log: {raw}"
     );
+}
+
+#[test]
+fn a_partial_catalog_never_extends_the_committed_scope() {
+    use std::fs;
+    let pending = Fixture::new("pending-input");
+    mark_other_as_retired(&pending.corpus());
+    let pending_dir = PathBuf::from(pending.corpus());
+    let text = fs::read_to_string(pending_dir.join("sources.tsv")).unwrap();
+    let row = text
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('\t')
+        .take(21)
+        .collect::<Vec<_>>()
+        .join("\t");
+    let partial = format!("#ebira-sources\tv=8\ttz=+00:00\trules=8\n{row}\n");
+    for state in ["first", "upgrade", "current"] {
+        let fixture = Fixture::new(&format!("interrupted-{state}"));
+        let dir = PathBuf::from(fixture.corpus());
+        let corpus = fixture.corpus();
+        if state == "first" {
+            fs::remove_dir_all(&dir).unwrap();
+            fs::create_dir(&dir).unwrap();
+        } else if state == "upgrade" {
+            let catalog = dir.join("sources.tsv");
+            let data = fs::read_to_string(&catalog).unwrap();
+            let row = data
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split('\t')
+                .take(21)
+                .collect::<Vec<_>>()
+                .join("\t");
+            fs::write(
+                catalog,
+                format!("#ebira-sources\tv=8\ttz=+09:00\trules=8\n{row}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("sources.tsv.partial"), &partial).unwrap();
+        fs::copy(
+            pending_dir.join("source-inputs.tsv"),
+            dir.join("source-inputs.tsv.partial"),
+        )
+        .unwrap();
+        run_failure(&["search", "--query", "surface", "--corpus", &corpus]);
+        if state == "first" {
+            let defaults = fixture.root.join(".codex/sessions");
+            fs::create_dir_all(&defaults).unwrap();
+            fs::copy(
+                pending.root.join("log.jsonl"),
+                defaults.join("unrelated.jsonl"),
+            )
+            .unwrap();
+            let refused = ebira_with_home(&fixture.root)
+                .args(["sync", "--corpus", &corpus])
+                .output()
+                .unwrap();
+            assert!(!refused.status.success());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("--source"));
+            assert!(!dir.join("sources.tsv").exists());
+            run(&[
+                "sync",
+                "--corpus",
+                &corpus,
+                "--source",
+                fixture.root.join("log.jsonl").to_str().unwrap(),
+            ]);
+        }
+        for _ in 0..2 {
+            assert!(run(&["sync", "--corpus", &corpus]).contains(r#""sources_seen":1"#));
+            let catalog = fs::read_to_string(dir.join("sources.tsv")).unwrap();
+            assert_eq!(catalog.lines().count(), 2);
+            assert!(!catalog.contains("pending-input") && !catalog.contains("unrelated.jsonl"));
+        }
+    }
+}
+
+#[test]
+fn unknown_catalogs_are_never_used_for_input_or_overwritten() {
+    use std::fs;
+    let fixture = Fixture::new("foreign-table");
+    let dir = fixture.root.join("unrelated");
+    fs::create_dir(&dir).unwrap();
+    let corpus = dir.to_str().unwrap();
+    let log = fixture.root.join("log.jsonl");
+    let log = log.to_str().unwrap();
+    let catalog = dir.join("sources.tsv");
+    let table = format!("name\tcategory\tpath\nPhoto\tother\t{log}\n");
+    for data in [
+        "",
+        "data\n",
+        &table,
+        "#ebira-sources\tv=99\ttz=+00:00\trules=1\n",
+    ] {
+        fs::write(&catalog, data).unwrap();
+        for args in [
+            vec!["sync", "--corpus", corpus],
+            vec!["sync", "--corpus", corpus, "--source", log],
+            vec!["sync", "--rebuild", "--corpus", corpus, "--source", log],
+        ] {
+            run_failure(&args);
+            assert_eq!(fs::read_to_string(&catalog).unwrap(), data);
+            assert!(!dir.join("segments").exists());
+        }
+    }
+    fs::write(
+        &catalog,
+        format!("#ebira-sources\tv=8\ttz=+00:00\nr\tother\t{log}\n"),
+    )
+    .unwrap();
+    run_failure(&["sync", "--corpus", corpus]);
+    assert!(!dir.join("segments").exists());
+}
+
+#[test]
+fn cleanup_is_limited_to_registered_segments() {
+    use std::fs;
+    let fixture = Fixture::new("cleanup");
+    let dir = fixture.root.join("separate");
+    let names = [
+        "corpus/unrelated.corpus",
+        "segments/unrelated.corpus",
+        "segments/unrelated.corpus.partial",
+        "segments/other-0123456789abcdef--1-2.corpus",
+    ];
+    for name in names {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "keep").unwrap();
+    }
+    let corpus = dir.to_str().unwrap();
+    run_failure(&[
+        "sync",
+        "--rebuild",
+        "--source",
+        dir.join("missing.jsonl").to_str().unwrap(),
+        "--corpus",
+        corpus,
+    ]);
+    run(&[
+        "sync",
+        "--source",
+        "examples/codex-session.jsonl",
+        "--corpus",
+        corpus,
+    ]);
+    run(&[
+        "sync",
+        "--rebuild",
+        "--source",
+        fixture.root.join("log.jsonl").to_str().unwrap(),
+        "--corpus",
+        corpus,
+    ]);
+    for name in names {
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "keep");
+    }
+    for flag in [&["--corpus", ""][..], &["--corpus="]] {
+        let result = ebira()
+            .current_dir(&fixture.root)
+            .args(["sync", "--rebuild", "--source", "log.jsonl"])
+            .args(flag)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!fixture.root.join("ebira.lock").exists());
+    }
+}
+
+#[test]
+fn invalid_force_paths_leave_no_pending_inputs() {
+    let fixture = Fixture::new("invalid-force");
+    let corpus = fixture.corpus();
+    run_failure(&[
+        "sync",
+        "--source",
+        "examples/codex-session.jsonl",
+        "--rebuild-source",
+        "missing.jsonl",
+        "--corpus",
+        &corpus,
+    ]);
+    assert!(!Path::new(&corpus)
+        .join("source-inputs.tsv.partial")
+        .exists());
+    assert!(run(&["sync", "--corpus", &corpus]).contains(r#""sources_seen":1"#));
+}
+
+#[test]
+fn truncated_segments_are_incomplete_then_rebuilt() {
+    use std::fs;
+    let fixture = Fixture::new("truncated");
+    let corpus = fixture.corpus();
+    for size in [1, 0] {
+        let segment = fs::read_dir(Path::new(&corpus).join("segments"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&segment)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        assert!(run(&["status", "--corpus", &corpus]).contains(r#""incomplete_sources":1"#));
+        assert!(run(&["sync", "--corpus", &corpus]).contains(r#""sources_processed":1"#));
+        assert!(run(&["search", "--query", "surface", "--corpus", &corpus])
+            .contains(r#""total_candidates":1"#));
+    }
+}
+
+#[test]
+fn migration_preserves_preview_and_offset_unless_overridden() {
+    let fixture = Fixture::new("migrate-settings");
+    let corpus = fixture.corpus();
+    let file = Path::new(&corpus).join("sources.tsv");
+    let old = std::fs::read_to_string(&file).unwrap();
+    let mut row = old
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('\t')
+        .take(21)
+        .collect::<Vec<_>>();
+    row[15] = "0";
+    std::fs::write(
+        &file,
+        format!(
+            "#ebira-sources\tv=8\ttz=+09:00\trules=8\n{}\n",
+            row.join("\t")
+        ),
+    )
+    .unwrap();
+    let sync = ebira()
+        .env_remove("EBIRA_TZ_OFFSET")
+        .args(["sync", "--corpus", &corpus])
+        .output()
+        .unwrap();
+    assert!(sync.status.success(), "{sync:?}");
+    let current = std::fs::read_to_string(&file).unwrap();
+    assert!(current.lines().next().unwrap().contains("tz=+09:00"));
+    assert_eq!(
+        current.lines().nth(1).unwrap().split('\t').nth(15),
+        Some("0")
+    );
+    let changed = ebira()
+        .env("EBIRA_TZ_OFFSET", "+00:00")
+        .args([
+            "sync",
+            "--rebuild",
+            "--corpus",
+            &corpus,
+            "--tool-output-chars",
+            "150",
+        ])
+        .output()
+        .unwrap();
+    assert!(changed.status.success(), "{changed:?}");
+    let current = std::fs::read_to_string(file).unwrap();
+    assert!(current.lines().next().unwrap().contains("tz=+00:00"));
+    assert_eq!(
+        current.lines().nth(1).unwrap().split('\t').nth(15),
+        Some("150")
+    );
+}
+
+#[test]
+fn a_foreign_segment_cannot_be_deleted_by_copying_an_active_source_id() {
+    let fixture = Fixture::new("same-prefix");
+    let dir = PathBuf::from(fixture.corpus());
+    let catalog = std::fs::read_to_string(dir.join("sources.tsv")).unwrap();
+    let id = catalog.lines().nth(1).unwrap().split('\t').next().unwrap();
+    let foreign = dir.join("segments").join(format!("{id}--100-200.corpus"));
+    std::fs::write(&foreign, b"keep this file").unwrap();
+    run_failure(&["sync", "--corpus", &fixture.corpus(), "--rebuild"]);
+    assert_eq!(std::fs::read(foreign).unwrap(), b"keep this file");
 }

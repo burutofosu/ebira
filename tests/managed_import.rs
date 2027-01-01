@@ -10,7 +10,6 @@ fn ebira() -> Command {
     command
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS");
     command
@@ -124,7 +123,14 @@ fn import_preserves_records_provenance_and_portability() {
 
     // Move an already indexed corpus, with an external source that must keep its path.
     let live = root.join("live.jsonl");
-    std::fs::write(&live, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"external live marker\"},\"sessionId\":\"live\"}\n").expect("write live source");
+    std::fs::write(
+        &live,
+        concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"external live marker"}}"#,
+            "\n"
+        ),
+    )
+    .expect("write live source");
     run(&["sync", "--corpus", text(&corpus), "--source", text(&live)]);
     let before = run(&[
         "search",

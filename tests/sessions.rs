@@ -12,17 +12,6 @@ const SECOND: &str = "22222222-2222-4222-8222-222222222222";
 const THREAD: &str = "01a00000-0000-7000-8000-000000000001";
 const EXEC: &str = "01a00000-0000-7000-8000-000000000002";
 
-fn claude(session: &str, uuid: &str, time: &str, role: &str, text: &str) -> String {
-    let content = if role == "user" {
-        format!("\"{text}\"")
-    } else {
-        format!(r#"[{{"type":"text","text":"{text}"}}]"#)
-    };
-    format!(
-        r#"{{"type":"{role}","sessionId":"{session}","uuid":"{uuid}","timestamp":"2026-09-{time}Z","cwd":"/work/app","message":{{"role":"{role}","content":{content}}}}}"#
-    ) + "\n"
-}
-
 struct Corpus {
     root: PathBuf,
     corpus: String,
@@ -33,52 +22,47 @@ impl Corpus {
         let root =
             std::env::temp_dir().join(format!("ebira-sessions-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let projects = root.join(".claude").join("projects").join("app");
-        let subagents = projects.join(FIRST).join("subagents");
-        std::fs::create_dir_all(&subagents).expect("create project folder");
+        let sessions = root.join(".codex").join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create session directory");
         std::fs::write(
-            projects.join(format!("{FIRST}.jsonl")),
+            sessions.join(format!("rollout-2026-09-01T00-00-00-{FIRST}.jsonl")),
             [
-                claude(FIRST, "u1", "01T00:00:00", "user", "start the cache work"),
-                claude(FIRST, "a1", "01T01:00:00", "assistant", "Started."),
+                format!(r#"{{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{{"id":"{FIRST}","cwd":"/work/app","source":"cli"}}}}"#),
+                r#"{"timestamp":"2026-09-01T00:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"start the cache work"}}"#.to_string(),
+                r#"{"timestamp":"2026-09-01T01:00:00Z","type":"event_msg","payload":{"type":"agent_message","message":"Started."}}"#.to_string(),
                 // The agent changed into a folder inside the project.
-                claude(FIRST, "a2", "01T01:30:00", "assistant", "In src.")
-                    .replace("\"cwd\":\"/work/app\"", "\"cwd\":\"/work/app/src\""),
-                claude(FIRST, "u2", "01T02:00:00", "user", "cache done, thanks"),
+                r#"{"timestamp":"2026-09-01T01:30:00Z","type":"turn_context","payload":{"cwd":"/work/app/src"}}"#.to_string(),
+                r#"{"timestamp":"2026-09-01T01:30:01Z","type":"event_msg","payload":{"type":"agent_message","message":"In src."}}"#.to_string(),
+                r#"{"timestamp":"2026-09-01T02:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"cache done, thanks"}}"#.to_string(),
+                String::new(),
             ]
-            .concat(),
+            .join("\n"),
         )
         .expect("write the first session");
         std::fs::write(
-            subagents.join("agent-a1.jsonl"),
+            sessions.join("rollout-2026-09-01T00-30-00-child.jsonl"),
             [
-                claude(
-                    FIRST,
-                    "s1",
-                    "01T00:30:00",
-                    "user",
-                    "look at the cache layer",
-                ),
-                claude(FIRST, "s2", "01T00:40:00", "assistant", "Looked."),
+                format!(r#"{{"timestamp":"2026-09-01T00:30:00Z","type":"session_meta","payload":{{"id":"child","session_id":"{FIRST}","parent_thread_id":"{FIRST}","cwd":"/work/app"}}}}"#),
+                r#"{"timestamp":"2026-09-01T00:30:00Z","type":"event_msg","payload":{"type":"user_message","message":"look at the cache layer"}}"#.to_string(),
+                r#"{"timestamp":"2026-09-01T00:40:00Z","type":"event_msg","payload":{"type":"agent_message","message":"Looked."}}"#.to_string(),
+                String::new(),
             ]
-            .concat(),
+            .join("\n"),
         )
         .expect("write the subagent");
         std::fs::write(
-            projects.join(format!("{SECOND}.jsonl")),
-            claude(SECOND, "w1", "03T00:00:00", "user", "release notes please"),
+            sessions.join(format!("rollout-2026-09-03T00-00-00-{SECOND}.jsonl")),
+            [
+                format!(r#"{{"timestamp":"2026-09-03T00:00:00Z","type":"session_meta","payload":{{"id":"{SECOND}","cwd":"/work/app","source":"cli"}}}}"#),
+                r#"{"timestamp":"2026-09-03T00:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"release notes please"}}"#.to_string(),
+                String::new(),
+            ]
+            .join("\n"),
         )
         .expect("write the second session");
-        let codex = root
-            .join(".codex")
-            .join("sessions")
-            .join("2026")
-            .join("09")
-            .join("02");
-        std::fs::create_dir_all(&codex).expect("create Codex folder");
         // Codex writes the person's message twice, as an event and as a response item.
         std::fs::write(
-            codex.join(format!("rollout-2026-09-02T00-00-00-{THREAD}.jsonl")),
+            sessions.join(format!("rollout-2026-09-02T00-00-00-{THREAD}.jsonl")),
             [
                 format!(r#"{{"timestamp":"2026-09-02T00:00:00.000Z","type":"session_meta","payload":{{"id":"{THREAD}","cwd":"/work/other","originator":"codex_desktop"}}}}"#),
                 r#"{"timestamp":"2026-09-02T00:00:05.000Z","type":"event_msg","payload":{"type":"user_message","message":"fix the parser"}}"#.to_string(),
@@ -93,7 +77,7 @@ impl Corpus {
         .expect("write the Codex thread");
         // A thread another program started with `codex exec`: the person wrote nothing in it.
         std::fs::write(
-            codex.join(format!("rollout-2026-09-02T05-00-00-{EXEC}.jsonl")),
+            sessions.join(format!("rollout-2026-09-02T05-00-00-{EXEC}.jsonl")),
             [
                 format!(r#"{{"timestamp":"2026-09-02T05:00:00.000Z","type":"session_meta","payload":{{"id":"{EXEC}","cwd":"/work/other","originator":"codex_exec","source":"exec"}}}}"#),
                 r#"{"timestamp":"2026-09-02T05:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"make the texture"}]}}"#.to_string(),
@@ -105,14 +89,10 @@ impl Corpus {
         .expect("write the exec thread");
         let corpus = root.join("corpus").to_str().expect("UTF-8").to_string();
         let corpus = Self { root, corpus };
-        let claude_projects = corpus.root.join(".claude").join("projects");
-        let codex_sessions = corpus.root.join(".codex").join("sessions");
         let sync = corpus
             .command("+09:00")
             .args(["sync", "--corpus", &corpus.corpus, "--source"])
-            .arg(&claude_projects)
-            .arg("--source")
-            .arg(&codex_sessions)
+            .arg(&sessions)
             .output()
             .expect("ebira runs");
         assert!(
@@ -129,7 +109,6 @@ impl Corpus {
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)
             .env("EBIRA_TZ_OFFSET", offset)
-            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env_remove("EBIRA_CORPUS");
         command
@@ -186,7 +165,7 @@ fn every_session_with_its_span_place_and_messages() {
     let first = block(&listed, FIRST);
     assert!(
         listed.contains(&format!(
-            "[2026-09-01 09:00 → 2026-09-01 11:00] claude session={FIRST}"
+            "[2026-09-01 09:00 → 2026-09-01 11:00] codex session={FIRST}"
         )),
         "{listed}"
     );
@@ -198,7 +177,7 @@ fn every_session_with_its_span_place_and_messages() {
         "the subagent's transcript counts in its parent's session: {first}"
     );
     assert!(
-        first.contains("\n  first [2026-09-01 09:00]: start the cache work (source-id=claude-"),
+        first.contains("\n  first [2026-09-01 09:00]: start the cache work (source-id=codex-"),
         "{first}"
     );
     assert!(
@@ -236,12 +215,12 @@ fn filters_order_and_pages() {
 
     let codex = corpus.run(&["sessions", "--app", "codex", "--format", "text"]);
     assert!(
-        codex.starts_with("# ebira sessions: 1 of 1 sessions"),
+        codex.starts_with("# ebira sessions: 3 of 3 sessions"),
         "{codex}"
     );
     let all = corpus.run(&["sessions", "--app", "codex", "--all", "--format", "text"]);
     assert!(
-        all.starts_with("# ebira sessions: 2 of 2 sessions") && !all.contains("left out"),
+        all.starts_with("# ebira sessions: 4 of 4 sessions") && !all.contains("left out"),
         "{all}"
     );
     assert!(
@@ -300,7 +279,7 @@ fn json_counts_the_persons_messages_as_said_does() {
         .find(&format!("\"session\":\"{FIRST}\""))
         .expect("first")..];
     assert!(
-        first.contains(r#""first_message":{"timestamp":"2026-09-01T00:00:00Z","local_time":"2026-09-01 09:00","text":"start the cache work","text_truncated":false,"source_ref":{"source_id":"claude-"#),
+        first.contains(r#""first_message":{"timestamp":"2026-09-01T00:00:00Z","local_time":"2026-09-01 09:00","text":"start the cache work","text_truncated":false,"source_ref":{"source_id":"codex-"#),
         "{first}"
     );
 }
@@ -310,7 +289,7 @@ fn a_session_list_needs_a_corpus_and_a_known_app() {
     let corpus = Corpus::new("errors");
     let wrong = corpus
         .command("")
-        .args(["sessions", "--app", "gemini", "--corpus", &corpus.corpus])
+        .args(["sessions", "--app", "unknown", "--corpus", &corpus.corpus])
         .output()
         .expect("ebira runs");
     assert!(!wrong.status.success());

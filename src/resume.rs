@@ -116,10 +116,11 @@ pub fn resume(
     let entry = catalog
         .get(&source_id)
         .expect("source was checked against catalog");
-    let mut scanned = scan_source(root, &source_id, requested_session)?;
-    if requested_session.is_none() {
-        scanned.matched_events = entry.event_count;
-    }
+    // A single file may contain several sessions. All summaries, recent messages,
+    // and commands must refer to the session named by the result.
+    let session = requested_session
+        .or_else(|| (!entry.last_session.is_empty()).then_some(entry.last_session.as_str()));
+    let mut scanned = scan_source(root, &source_id, session)?;
     let Some(current) = scanned.current.take() else {
         if let Some(session) = requested_session {
             print_not_found("session", session)?;
@@ -219,13 +220,13 @@ fn scan_paths(paths: &[PathBuf], session_filter: Option<&str>) -> io::Result<Sca
     let mut state = RecoveryState::default();
     let mut humans: Vec<Arc<RecoveryEvent>> = Vec::new();
     let mut humans_seen = 0u64;
-    let mut seen = SeenMessages::default();
+    let mut seen = BTreeMap::<String, SeenMessages>::new();
     let mut copies_skipped = 0u64;
     let mut imported_skipped = 0u64;
     let mut compactions = 0u64;
     let mut last_compaction_at = String::new();
     let mut summaries = 0u64;
-    let mut recent_assistants = Vec::new();
+    let mut recent_assistants: Vec<Arc<RecoveryEvent>> = Vec::new();
     let mut recent_commands = Vec::new();
     for path in paths {
         let file = File::open(path)?;
@@ -258,13 +259,14 @@ fn scan_paths(paths: &[PathBuf], session_filter: Option<&str>) -> io::Result<Sca
             };
             let (body, read_truncated) = read_body(&mut reader, header.body_len, limit)?;
             let body_truncated = read_truncated || header.body_cut;
-            let event = RecoveryEvent {
+            let mut event = RecoveryEvent {
                 event_index: header.event_index,
                 source_ref: SourceRef {
                     source_id: header.source_id.clone(),
                     line: header.line,
                     byte_start: header.byte_start,
                     byte_len: header.byte_len,
+                    raw_hash: header.raw_hash,
                 },
                 session: header.session,
                 turn: header.turn,
@@ -283,7 +285,7 @@ fn scan_paths(paths: &[PathBuf], session_filter: Option<&str>) -> io::Result<Sca
             };
             match persons_message(event.sender.as_str(), &event.via) {
                 Some(PersonsMessage::Own) => {
-                    if seen.first(
+                    if seen.entry(event.session.clone()).or_default().first(
                         &event.timestamp,
                         &human_text_from_body(&event.body).0,
                         &event.via,
@@ -298,12 +300,14 @@ fn scan_paths(paths: &[PathBuf], session_filter: Option<&str>) -> io::Result<Sca
                 Some(PersonsMessage::Imported) => imported_skipped += 1,
                 None => {}
             }
-            if event.kind == EventKind::Assistant {
+            if event.kind == EventKind::Assistant
+                && !recent_assistants
+                    .last()
+                    .is_some_and(|last| event.mirrors(last))
+            {
                 keep_last(&mut recent_assistants, &event, KEPT_RECENT_ASSISTANTS);
             }
-            // The call itself (Claude tool_use, Codex *_call), not begin/end progress events.
-            let is_call = is_tool_call(event.kind, &event.event_type, &event.body);
-            if is_call {
+            if is_tool_call(event.kind, &event.event_type) {
                 keep_last(&mut recent_commands, &event, BRIEF_COMMANDS);
             }
             if crate::core::is_compaction(&event.event_type) {
@@ -313,7 +317,7 @@ fn scan_paths(paths: &[PathBuf], session_filter: Option<&str>) -> io::Result<Sca
             if event.kind == EventKind::Summary {
                 summaries += 1;
             }
-            let embedded = embedded_messages(&event);
+            let embedded = embedded_messages(&mut event);
             state.accept(event, embedded);
         }
     }
@@ -355,7 +359,7 @@ fn brief_json(
     let source_path = &entry.path;
     let boundary_reached = corpus::source_is_complete(entry);
     // Replies and commands are read from the log itself, and only from the log the corpus read.
-    let (mut log, freshness) = corpus::open_log(entry);
+    let (mut log, mut freshness) = corpus::open_log(entry);
     let source_ref = |event: &RecoveryEvent| source_ref_json(&event.source_ref, source_path);
 
     let mut budget = BRIEF_HUMAN_TEXT_BUDGET;
@@ -392,8 +396,20 @@ fn brief_json(
     wanted.sort_by_key(|reference| reference.byte_start);
     let mut originals = BTreeMap::new();
     for reference in wanted {
-        if let Some(fields) = original_fields(log.as_mut(), reference) {
-            originals.insert(reference.byte_start, fields);
+        match original_fields(log.as_mut(), reference) {
+            Ok(Some(fields)) => {
+                originals.insert(reference.byte_start, fields);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                freshness = if error.kind() == io::ErrorKind::InvalidData {
+                    corpus::Freshness::Rewritten(freshness.observed_size(entry))
+                } else {
+                    corpus::Freshness::Unreachable
+                };
+                originals.clear();
+                break;
+            }
         }
     }
     let original = |event: &RecoveryEvent| originals.get(&event.source_ref.byte_start);
@@ -421,16 +437,15 @@ fn brief_json(
     texts.reverse();
 
     let commands = scanned.recent_commands.iter().map(|event| {
-        let calls = original(event)
-            .map(|fields| tool_calls(fields))
-            .unwrap_or_default();
-        let (name, input) = calls.into_iter().last().unwrap_or_else(|| {
-            let values = body_fields(&event.body)
-                .into_iter()
-                .map(|(_, value)| value)
-                .collect::<Vec<_>>();
-            (event.event_type.clone(), values.join("\n"))
-        });
+        let (name, input) = original(event)
+            .and_then(|fields| tool_call(fields))
+            .unwrap_or_else(|| {
+                let values = body_fields(&event.body)
+                    .into_iter()
+                    .map(|(_, value)| value)
+                    .collect::<Vec<_>>();
+                (event.event_type.clone(), values.join("\n"))
+            });
         let (input, cut) = bounded(&input, BRIEF_COMMAND_LIMIT);
         json::Object::new()
             .name("timestamp", &event.timestamp)
@@ -520,86 +535,76 @@ fn source_ref_json(source_ref: &SourceRef, source_path: &str) -> String {
 
 /// A record read from its log, opened by `corpus::open_log` only when it is the log the corpus
 /// read.
-fn original_fields(log: Option<&mut LogFile>, source_ref: &SourceRef) -> Option<Vec<Field>> {
+fn original_fields(
+    log: Option<&mut LogFile>,
+    source_ref: &SourceRef,
+) -> io::Result<Option<Vec<Field>>> {
     if source_ref.byte_len == 0 || source_ref.byte_len > MAX_ORIGINAL_RECORD_BYTES {
-        return None;
+        return Ok(None);
     }
-    let file = log?;
-    file.seek(io::SeekFrom::Start(source_ref.byte_start)).ok()?;
+    let Some(file) = log else {
+        return Ok(None);
+    };
+    file.seek(io::SeekFrom::Start(source_ref.byte_start))?;
     let mut bytes = vec![0; source_ref.byte_len as usize];
-    file.read_exact(&mut bytes).ok()?;
+    file.read_exact(&mut bytes)?;
+    if corpus::extend_hash(corpus::FNV_OFFSET, &bytes) != source_ref.raw_hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "original record has changed",
+        ));
+    }
     while matches!(bytes.last(), Some(b'\n' | b'\r')) {
         bytes.pop();
     }
-    parse_record(&bytes, source_ref.byte_start).ok()
+    Ok(parse_record(&bytes, source_ref.byte_start).ok())
 }
 
-/// Visible reply text: Claude `text` blocks and Codex `output_text` blocks, not thinking.
+/// The visible output text of a Codex reply.
 fn assistant_text(fields: &[Field]) -> String {
+    if fields
+        .iter()
+        .any(|f| f.path == "/type" && f.value == "event_msg")
+        && fields
+            .iter()
+            .any(|f| f.path == "/payload/type" && f.value == "agent_message")
+    {
+        return fields
+            .iter()
+            .find(|f| f.path == "/payload/message")
+            .map(|f| f.value.clone())
+            .unwrap_or_default();
+    }
     let mut text = String::new();
-    for prefix in ["/message/content/", "/payload/content/"] {
-        for field in fields {
-            let Some(index) = field
-                .path
-                .strip_prefix(prefix)
-                .and_then(|rest| rest.strip_suffix("/type"))
-            else {
-                continue;
-            };
-            if !matches!(field.value.as_str(), "text" | "output_text") {
-                continue;
+    let prefix = "/payload/content/";
+    for field in fields {
+        let Some(index) = field
+            .path
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix("/type"))
+        else {
+            continue;
+        };
+        if field.value != "output_text" {
+            continue;
+        }
+        let wanted = format!("{}{}/text", prefix, index);
+        if let Some(value) = fields.iter().find(|candidate| candidate.path == wanted) {
+            if !text.is_empty() {
+                text.push('\n');
             }
-            let wanted = format!("{}{}/text", prefix, index);
-            if let Some(value) = fields.iter().find(|candidate| candidate.path == wanted) {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&value.value);
-            }
+            text.push_str(&value.value);
         }
     }
     text
 }
 
-/// Tool calls in a record as (name, input): Claude `tool_use` blocks, Codex function and
-/// custom tool calls. Inputs are flattened to `key: value` lines.
-fn tool_calls(fields: &[Field]) -> Vec<(String, String)> {
-    let mut calls = Vec::new();
-    for field in fields {
-        let Some(index) = field
-            .path
-            .strip_prefix("/message/content/")
-            .and_then(|rest| rest.strip_suffix("/type"))
-        else {
-            continue;
-        };
-        if field.value != "tool_use" {
-            continue;
-        }
-        let prefix = format!("/message/content/{}/", index);
-        let name = fields
-            .iter()
-            .find(|candidate| candidate.path == format!("{}name", prefix))
-            .map(|candidate| candidate.value.clone())
-            .unwrap_or_default();
-        let input_prefix = format!("{}input/", prefix);
-        let input = fields
-            .iter()
-            .filter_map(|candidate| {
-                candidate
-                    .path
-                    .strip_prefix(&input_prefix)
-                    .map(|key| format!("{}: {}", key, candidate.value))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        calls.push((name, input));
-    }
+/// The name and input of a Codex function, custom tool or shell call.
+fn tool_call(fields: &[Field]) -> Option<(String, String)> {
     let payload_type = fields
         .iter()
         .find(|field| field.path == "/payload/type")
-        .map(|field| field.value.as_str())
-        .unwrap_or("");
+        .map(|field| field.value.as_str())?;
     if matches!(
         payload_type,
         "function_call" | "custom_tool_call" | "local_shell_call"
@@ -625,47 +630,81 @@ fn tool_calls(fields: &[Field]) -> Vec<(String, String)> {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
-        calls.push((name, input));
+        Some((name, input))
+    } else {
+        None
     }
-    calls
 }
 
-fn embedded_messages(event: &RecoveryEvent) -> Vec<RecoveryEvent> {
+fn embedded_messages(event: &mut RecoveryEvent) -> Vec<RecoveryEvent> {
     if !crate::core::carries_replacement_history(Some(&event.event_type)) {
         return Vec::new();
     }
-    let fields = body_fields(&event.body);
-    let mut result = Vec::new();
-    for (path, value) in &fields {
-        if !path.ends_with("/role") || !matches!(value.as_str(), "user" | "assistant") {
+    // Codex embeds an array of messages. Only direct message fields or text parts
+    // belong to an entry; metadata or roles buried in tool arguments do not.
+    #[derive(Default)]
+    struct Embedded {
+        role: String,
+        session: String,
+        turn: String,
+        timestamp: String,
+        call_id: String,
+        body: String,
+    }
+    let mut messages = BTreeMap::<usize, Embedded>::new();
+    // The envelope belongs to the live turn. Quoted history belongs only to the
+    // session and turn that actually supplied it, never to the enclosing event.
+    for (path, value) in body_fields(&std::mem::take(&mut event.body)) {
+        let Some((index, key)) = path
+            .strip_prefix("/payload/replacement_history/")
+            .or_else(|| path.strip_prefix("/replacement_history/"))
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            push_field(&mut event.body, &path, &value);
             continue;
-        }
-        let prefix = path.strip_suffix("/role").unwrap_or(path);
-        let mut body = String::new();
-        for (field_path, field_value) in &fields {
-            if field_path == &format!("{}/text", prefix)
-                || field_path == &format!("{}/message", prefix)
+        };
+        let Ok(index) = index.parse() else { continue };
+        let item = messages.entry(index).or_default();
+        match key {
+            "role" => item.role = value,
+            "session_id" | "sessionId" | "session" => item.session = value,
+            "turn_id" | "turnId" | "turn" => item.turn = value,
+            "timestamp" => item.timestamp = value,
+            "call_id" | "callId" => item.call_id = value,
+            "text" | "message" => push_field(&mut item.body, &path, &value),
+            _ if key
+                .strip_prefix("content/")
+                .and_then(|tail| tail.strip_suffix("/text"))
+                .is_some_and(|n| n.parse::<usize>().is_ok()) =>
             {
-                push_field(&mut body, field_path, field_value);
+                push_field(&mut item.body, &path, &value)
             }
+            _ => {}
         }
-        if body.is_empty() {
+    }
+    let mut template = event.clone();
+    template.body.clear();
+    template.cwd.clear();
+    template.repository.clear();
+    template.sender = Sender::Unknown;
+    template.via = "embedded_history".to_string();
+    template.event_type = "embedded_history_message".to_string();
+    template.embedded_history = true;
+    let mut result = Vec::new();
+    for item in messages.into_values() {
+        if !matches!(item.role.as_str(), "user" | "assistant") || item.body.is_empty() {
             continue;
         }
-        let mut embedded = event.clone();
-        embedded.sender = Sender::Unknown;
-        embedded.via = "embedded_history".to_string();
-        embedded.kind = EventKind::from_str(value);
-        embedded.role = value.clone();
-        embedded.event_type = "embedded_history_message".to_string();
-        if let Some((_, turn_id)) = fields
-            .iter()
-            .find(|(field_path, _)| field_path == &format!("{}/turn_id", prefix))
-        {
-            embedded.turn = turn_id.clone();
+        let mut embedded = template.clone();
+        embedded.kind = EventKind::from_str(&item.role);
+        embedded.role = item.role;
+        if !item.session.is_empty() {
+            embedded.session = item.session;
         }
-        embedded.body = body;
-        embedded.embedded_history = true;
+        embedded.turn = item.turn;
+        embedded.timestamp = item.timestamp;
+        embedded.call_id = item.call_id;
+        embedded.body = item.body;
         result.push(embedded);
     }
     result
@@ -977,7 +1016,7 @@ mod tests {
 
     #[test]
     fn compaction_history_fields_keep_multiline_and_index_boundaries() {
-        let event = RecoveryEvent {
+        let mut event = RecoveryEvent {
             event_index: 7,
             source_ref: SourceRef::default(),
             session: "session".to_string(),
@@ -1001,7 +1040,7 @@ mod tests {
             sender: crate::core::Sender::Unknown,
             via: String::new(),
         };
-        let embedded = embedded_messages(&event);
+        let embedded = embedded_messages(&mut event);
         assert_eq!(embedded.len(), 2);
         assert_eq!(embedded[0].kind, EventKind::User);
         assert!(embedded[0].body.contains("first\nline"));

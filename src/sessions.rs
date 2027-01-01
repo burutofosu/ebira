@@ -1,8 +1,6 @@
 //! `sessions`: the conversations the corpus holds, one entry for each session, with when it
-//! ran, where, how much the person said in it, and how it began and ended. A Claude Code
-//! subagent's transcript and a Codex child thread record their parent's session, so they are
-//! counted in it. The person's messages are counted as `said` lists them: a copy of a message
-//! and an imported copy are not counted again.
+//! ran, where, how much the person said in it, and how it began and ended. The person's
+//! messages are counted as said lists them, excluding duplicates and imported copies.
 
 use crate::core::{
     human_text_from_body, is_compaction, persons_message, PersonsMessage, SeenMessages, Sender,
@@ -68,6 +66,7 @@ struct Session {
     records: u64,
     agent_records: u64,
     compactions: u64,
+    seen: SeenMessages,
     person_messages: u64,
     person_chars: u64,
     matched_messages: u64,
@@ -292,7 +291,6 @@ pub fn run(root: &Path, request: &SessionsRequest) -> io::Result<()> {
             .collect::<io::Result<Vec<_>>>()
     })?;
     let mut sessions = BTreeMap::<String, Session>::new();
-    let mut seen = SeenMessages::default();
     for scan in scans.into_iter().flatten() {
         for (id, partial) in scan.sessions {
             sessions
@@ -304,7 +302,10 @@ pub fn run(root: &Path, request: &SessionsRequest) -> io::Result<()> {
                 .absorb(partial);
         }
         for found in scan.persons {
-            if !seen.first(
+            let Some(session) = sessions.get_mut(&found.session) else {
+                continue;
+            };
+            if !session.seen.first(
                 &found.message.timestamp,
                 &found.message.text,
                 &found.via,
@@ -315,9 +316,7 @@ pub fn run(root: &Path, request: &SessionsRequest) -> io::Result<()> {
             let matched = query.as_deref().is_some_and(|query| {
                 fold(&found.message.text, request.fold_ascii_case).contains(query)
             });
-            if let Some(session) = sessions.get_mut(&found.session) {
-                session.person(found.message, matched);
-            }
+            session.person(found.message, matched);
         }
     }
     let cwd = request.cwd.as_deref().map(str::to_ascii_lowercase);

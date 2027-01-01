@@ -1,7 +1,7 @@
 use crate::format::{decode_token, encode_token};
 use crate::json;
 use crate::private_fs;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -51,6 +51,23 @@ impl ImportInventory {
     /// The registered imports as a JSON array, for `ebira status`.
     pub fn entries_json(&self) -> String {
         observed_entries_json(&self.entries)
+    }
+
+    /// A missing root is reported as an unavailable source. Reading just part of a
+    /// managed directory, however, would silently drop the rest of its projection.
+    pub fn check_for_sync(&self) -> io::Result<()> {
+        for entry in &self.entries {
+            if !matches!(entry.disposition.as_str(), "present" | "missing") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "managed import {} is {}. Check {} and restore its JSONL files before syncing",
+                        entry.managed_source, entry.disposition, entry.file_manifest
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -110,10 +127,14 @@ pub fn store_root(corpus: &Path) -> PathBuf {
     corpus.to_path_buf()
 }
 
+/// Resolving paths for a read needs only the registry, even if an import is offline.
+pub fn registered(corpus: &Path) -> io::Result<Vec<ManagedImport>> {
+    load_registry(&store_root(corpus).join(REGISTRY_FILE))
+}
+
 pub fn inventory(corpus: &Path) -> io::Result<ImportInventory> {
     let store = store_root(corpus);
-    let registry = store.join(REGISTRY_FILE);
-    let imports = load_registry(&registry)?;
+    let imports = registered(corpus)?;
     let mut entries = Vec::with_capacity(imports.len());
     let mut unavailable_imports = 0u64;
     for import in imports {
@@ -122,8 +143,14 @@ pub fn inventory(corpus: &Path) -> io::Result<ImportInventory> {
             .parent()
             .unwrap_or(&managed_source_path)
             .join(FILE_MANIFEST);
-        let disposition = match fs::metadata(&managed_source_path) {
-            Ok(metadata) if metadata.is_dir() => "present",
+        let disposition = match fs::symlink_metadata(&managed_source_path) {
+            Ok(metadata) if metadata.is_dir() => {
+                match matches_manifest(&import, &managed_source_path, &file_manifest_path) {
+                    Ok(true) => "present",
+                    Ok(false) => "incomplete",
+                    Err(_) => "unreadable",
+                }
+            }
             Ok(_) => "not_directory",
             Err(error) if error.kind() == io::ErrorKind::NotFound => "missing",
             Err(_) => "unreadable",
@@ -142,6 +169,47 @@ pub fn inventory(corpus: &Path) -> io::Result<ImportInventory> {
         entries,
         unavailable_imports,
     })
+}
+
+/// Match relative names and byte lengths. The original paths and modification
+/// times describe the machine that made the copy and need not match here.
+fn matches_manifest(import: &ManagedImport, root: &Path, manifest: &Path) -> io::Result<bool> {
+    if !fs::symlink_metadata(manifest)?.is_file() {
+        return Ok(false);
+    }
+    let mut lines = BufReader::new(File::open(manifest)?).lines();
+    if lines.next().transpose()?.as_deref() != Some(FILES_HEADER) {
+        return Ok(false);
+    }
+    let mut actual = collect_jsonl(root)?
+        .into_iter()
+        .map(|file| (file.relative, file.bytes))
+        .collect::<BTreeMap<_, _>>();
+    if actual.len() as u64 != import.files {
+        return Ok(false);
+    }
+    let mut total = 0u64;
+    for line in lines {
+        let line = line?;
+        let parts = line.split('\t').collect::<Vec<_>>();
+        let [original, relative, bytes, modified] = parts.as_slice() else {
+            return Ok(false);
+        };
+        let (Ok(relative), Ok(bytes)) = (decode_token(relative), bytes.parse::<u64>()) else {
+            return Ok(false);
+        };
+        let path = Path::new(&relative);
+        if original.is_empty()
+            || decode_token(original).is_err()
+            || !is_safe_relative(path)
+            || actual.remove(path) != Some(bytes)
+            || modified.parse::<u64>().is_err()
+        {
+            return Ok(false);
+        }
+        total = total.saturating_add(bytes);
+    }
+    Ok(actual.is_empty() && total == import.bytes)
 }
 
 pub fn import(
@@ -178,6 +246,8 @@ pub fn import(
     }
 
     let store = store_root(corpus);
+    let registry = store.join(REGISTRY_FILE);
+    let mut entries = load_registry(&registry)?;
     private_fs::create_dir_all(&store)?;
     let imports_root = store.join(IMPORTS_DIRECTORY);
     private_fs::create_dir_all(&imports_root)?;
@@ -240,10 +310,8 @@ pub fn import(
         files: copied_files.len() as u64,
         bytes: bytes_copied,
     };
-    let registry = store.join(REGISTRY_FILE);
-    let mut entries = load_registry(&registry)?;
     entries.push(entry.clone());
-    write_registry(&registry, &entries)?;
+    write_registry(&registry, &entries, &import_id)?;
 
     let managed_source = store.join(&managed_relative);
     let projection_state = if corpus.join("sources.tsv").is_file() {
@@ -369,7 +437,7 @@ fn unused_import_id(root: &Path, imported_at_ms: u64) -> String {
 }
 
 fn load_registry(path: &Path) -> io::Result<Vec<ManagedImport>> {
-    match fs::metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(invalid_registry(path, 1, "registry path is not a file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -455,9 +523,13 @@ fn load_registry(path: &Path) -> io::Result<Vec<ManagedImport>> {
     Ok(imports)
 }
 
-fn write_registry(path: &Path, imports: &[ManagedImport]) -> io::Result<()> {
-    let partial = path.with_file_name(format!("{}.partial", REGISTRY_FILE));
-    let mut writer = BufWriter::new(private_fs::create(&partial)?);
+fn write_registry(path: &Path, imports: &[ManagedImport], import_id: &str) -> io::Result<()> {
+    let partial = path.with_file_name(format!("{REGISTRY_FILE}.{import_id}.partial"));
+    let mut writer = BufWriter::new(
+        private_fs::write_options()
+            .create_new(true)
+            .open(&partial)?,
+    );
     writeln!(writer, "{}", REGISTRY_HEADER)?;
     let mut imports = imports.to_vec();
     imports.sort_by(|left, right| {

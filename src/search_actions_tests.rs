@@ -24,7 +24,7 @@ impl Fixture {
         .enumerate()
         .map(|(index, timestamp)| {
             format!(
-                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"--needle {index}\"}},\"sessionId\":\"s1\",\"uuid\":\"u{index}\",\"timestamp\":\"{timestamp}\"}}\n"
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"--needle {index}\"}}]}},\"session_id\":\"s1\",\"timestamp\":\"{timestamp}\"}}\n"
             )
         })
         .collect::<String>();
@@ -296,7 +296,7 @@ fn stale_source_actions_sync_the_selected_corpus() {
 
     let fixture = Fixture::new("stale-source");
     std::fs::OpenOptions::new().append(true).open(fixture.root.join("session.jsonl")).unwrap()
-        .write_all(b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"appended\"},\"sessionId\":\"s1\"}\n").unwrap();
+        .write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"appended\"},\"session_id\":\"s1\"}\n").unwrap();
     let mut request = fixture.request("");
     request.query = "absent".into();
     let actions = fixture.follow(&fixture.result(&request));

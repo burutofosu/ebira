@@ -6,13 +6,13 @@ use std::process::{Command, Output};
 
 const EBIRA: &str = env!("CARGO_BIN_EXE_ebira");
 
-/// A Claude Code session with two messages from the person and a reply, written in UTC.
+/// A Codex session with two messages from the person and a reply, written in UTC.
 const SESSION: &str = concat!(
-    r#"{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-09-01T00:00:00Z","cwd":"/work","message":{"role":"user","content":"keep the retry budget at three"}}"#,
+    r#"{"timestamp":"2026-09-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"keep the retry budget at three"}]}}"#,
     "\n",
-    r#"{"type":"assistant","sessionId":"s1","uuid":"a1","timestamp":"2026-09-01T00:00:30Z","cwd":"/work","message":{"role":"assistant","content":[{"type":"text","text":"The retry budget stays at three."}]}}"#,
+    r#"{"timestamp":"2026-09-01T00:00:30Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The retry budget stays at three."}]}}"#,
     "\n",
-    r#"{"type":"user","sessionId":"s1","uuid":"u2","timestamp":"2026-09-01T15:30:00Z","cwd":"/work","message":{"role":"user","content":"now the retry budget is four"}}"#,
+    r#"{"timestamp":"2026-09-01T15:30:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"now the retry budget is four"}]}}"#,
     "\n",
 );
 
@@ -27,7 +27,7 @@ impl Corpus {
         let root =
             std::env::temp_dir().join(format!("ebira-text-views-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let source = root.join(".claude").join("projects").join("work");
+        let source = root.join(".codex").join("sessions");
         std::fs::create_dir_all(&source).expect("create source directory");
         std::fs::write(source.join("s1.jsonl"), SESSION).expect("write session");
         let corpus = root
@@ -78,7 +78,6 @@ fn command(root: &Path, offset: &str) -> Command {
         .env("HOME", root)
         .env("USERPROFILE", root)
         .env("EBIRA_TZ_OFFSET", offset)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS");
     command
@@ -101,8 +100,7 @@ fn search_has_a_text_view_with_local_times_and_references() {
         "{found}"
     );
     assert!(
-        found
-            .contains("\n[2026-09-01 09:00] human (user, via: typed) session=s1 source-id=claude-"),
+        found.contains("\n[2026-09-01 09:00] human (user, via: typed) session=s1 source-id=codex-"),
         "{found}"
     );
     assert!(found.contains("keep the retry budget at three"), "{found}");
@@ -221,7 +219,7 @@ fn said_and_context_name_the_zone_of_their_times() {
         ),
         "{said}"
     );
-    assert!(said.contains("\n[2026-09-02 00:30] claude typed"), "{said}");
+    assert!(said.contains("\n[2026-09-02 00:30] codex typed"), "{said}");
     let many = corpus.ok(&[
         "said", "--query", "three", "--query", "four", "--format", "text",
     ]);

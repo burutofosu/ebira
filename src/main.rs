@@ -1,4 +1,3 @@
-mod ask;
 mod commits;
 mod context_text;
 mod core;
@@ -32,86 +31,8 @@ struct CommandSpec {
     summary: &'static str,
     details: &'static [&'static str],
     values: &'static [&'static str],
-    /// The one argument given without an option name, if the command takes one.
-    positional: Option<&'static str>,
     flags: &'static [&'static str],
 }
-
-const ASK_DETAILS: &[&str] = &[
-    "  <question>                   what to find out, in your own words",
-    "  --quick                      the cheap model throughout, without the check for later changes:",
-    "                               about a tenth of the cost, with more mistakes",
-    "  --cwd <text>                 conversations whose working directory contains the text",
-    "  --from <time>, --to <time>   a yyyy-mm-dd date or an RFC 3339 time",
-    "  --term <text>                a search string; repeat it to name several (otherwise the",
-    "                               strong model chooses them)",
-    "  --no-api                     search only, and list the records the answer would read",
-    "                               (needs --term; nothing is sent or spent)",
-    "  --no-sweep                   do not screen every message you wrote in the scope: by default",
-    "                               every one of them (the newest 4000 at most; --sweep-limit <n>",
-    "                               changes that) is screened for bearing on the question, beyond",
-    "                               those that hold a search string, and the check for later",
-    "                               changes reads every later message of yours; the agents' records",
-    "                               are found by the strings either way",
-    "  --export <path>              also write, as text, the records the answer read and (with",
-    "                               --sweep) every message of yours judged to bear on the question,",
-    "                               whole, for reading elsewhere",
-    "  --format json|text           the result as one JSON object (default) or as text",
-    "",
-    "Service and models (saved by `ebira ask-setup`; a flag or an environment variable wins):",
-    "  --api <name>                 anthropic (default), openai, gemini, openrouter, or compatible:",
-    "                               any service or local server with the OpenAI Chat Completions API",
-    "  --api-url <url>              the base URL; compatible needs it (http://localhost:11434/v1)",
-    "  --api-key-env <name>         the variable that holds the key, if not the service's own:",
-    "                               ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY,",
-    "                               OPENROUTER_API_KEY, or EBIRA_ASK_API_KEY (compatible)",
-    "  --strong-model <id>          plans the search and writes the answer (default claude-opus-5-5)",
-    "  --cheap-model <id>           screens and drafts, and with --quick does everything",
-    "                               (default claude-haiku-5-5)",
-    "The variables: EBIRA_ASK_API, EBIRA_ASK_API_URL, EBIRA_ASK_API_KEY_ENV, EBIRA_ASK_STRONG_MODEL,",
-    "EBIRA_ASK_CHEAP_MODEL. A service other than anthropic needs both models chosen. Prices are",
-    "known for Claude models only; other calls are recorded with their tokens and no price.",
-    "",
-    "One step's model, and breadth:",
-    "  --plan-model <id>            chooses search strings (default: the strong model)",
-    "  --screen-model <id>          screens the records found (default: the cheap model)",
-    "  --draft-model <id>           writes the draft that feeds the second round (the cheap model)",
-    "  --answer-model <id>          writes the answer (default: the strong model)",
-    "  --effort <level>             low | medium | high | xhigh | max for the answer (default medium)",
-    "  --keep <n>                   ranked records to read (default 40; recent messages may add more)",
-    "  --person-per-term <n>        the person's messages per search string (default 60)",
-    "  --agent-per-term <n>         the agents' replies per search string (default 40; 0 for none)",
-    "  --candidates <n>             records screened per round (default 600)",
-    "",
-    "How the sweep reads your messages, and what reaches the answer:",
-    "  --no-sweep-context           screen each message alone, as 0.5.0 did, without the end of",
-    "                               the agent's reply before it and its turn's last reply",
-    "  --no-sweep-chunks            screen a long message by its head and tail, as 0.5.0 did",
-    "  --delivery current|spread    spread (default): the highest scores first, one session at",
-    "                               a time, identical messages once, within a character budget;",
-    "                               current, as 0.5.0 did: the best 40, then a digest of 300",
-    "",
-    "Ways under trial, for measuring (they may change or go):",
-    "  --turn-replies               screen the agent's replies in the turns of relevant messages",
-    "  --agent-select newest|idf|all which of the agents' records holding a string are screened",
-    "                               (default newest)",
-    "  --evidence-only              stop before the answer and write, as JSON, what it would read",
-    "",
-    "Also reads up to 8 recent human messages from each of the 4 newest related sessions,",
-    "within the date/directory bounds. The result reports the coverage and any unread tail.",
-    "Each search string is also searched, in the same pass, with a space and with none between",
-    "ASCII letters or digits and kana or kanji (CSV 取り込み, CSV取り込み).",
-    "When the screen judges none of the records found relevant, the result says first that",
-    "they do not settle the question, with the strings searched and how many records they found,",
-    "and the answer reads the closest, up to 8 (disposition nothing_relevant; no_records when",
-    "nothing was found).",
-    "A reply cut at max_tokens is retried once with twice the output allowance (up to 64000).",
-    "Both billed attempts are recorded, including a failed attempt.",
-    "",
-    "The question and the text of the records read go to the API you name (Anthropic's unless",
-    "--api or `ebira ask-setup` says otherwise) under your key; nothing else leaves the computer.",
-    "Every call is written to a ledger that `ebira ask-usage` sums.",
-];
 
 const FILTERS: &[&str] = &[
     "",
@@ -193,14 +114,14 @@ const COMMANDS: &[CommandSpec] = &[
         details: &[
             "  --source <path>              a JSONL file (.jsonl or .jsonl.zst) or a directory of them,",
             "                               kept for later syncs;",
-            "                               without it the first sync reads the Claude Code and Codex",
-            "                               transcript directories",
-            "  --rebuild                    build the corpus again; with --source, from exactly those",
+            "                               without it the first sync reads the Codex sessions and",
+            "                               archived_sessions directories",
+            "  --rebuild                    build again, keeping managed imports. With --source,",
+            "                               replace the other registered sources with those paths",
             "  --rebuild-source <path>      read again the logs at a path: one log, or all under a directory",
             "  --tool-output-chars <n>      characters kept from each tool output (default 300)",
         ],
         values: &["--corpus", "--source", "--rebuild-source", "--tool-output-chars"],
-        positional: None,
         flags: &["--rebuild"],
     },
     CommandSpec {
@@ -209,12 +130,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "Show the corpus, its sources and imports, and what is not yet indexed",
         details: &[],
         values: &["--corpus"],
-        positional: None,
         flags: &[],
     },
     CommandSpec {
         name: "sessions",
-        synopsis: "[--app claude|codex|other] [--cwd <text>] [--query <text>] [--ignore-case] [--from <time>] [--to <time>] [--order desc|asc] [--all] [--limit <n>] [--offset <n>] [--format json|text]",
+        synopsis: "[--app codex|other] [--cwd <text>] [--query <text>] [--ignore-case] [--from <time>] [--to <time>] [--order desc|asc] [--all] [--limit <n>] [--offset <n>] [--format json|text]",
         summary: "List the conversations: when each ran, where, how much the person said, and how it began",
         details: &[
             "  --cwd <text>                 sessions with a working directory that contains the text",
@@ -227,8 +147,7 @@ const COMMANDS: &[CommandSpec] = &[
             "  --format json|text           one JSON object (default), or text with times in the",
             "                               corpus's zone",
             "",
-            "A subagent's transcript and a Codex child thread count in their parent's session. The",
-            "person's messages are counted as `said` lists them.",
+            "Sessions count the person's messages as said lists them.",
         ],
         values: &[
             "--corpus",
@@ -242,12 +161,11 @@ const COMMANDS: &[CommandSpec] = &[
             "--offset",
             "--format",
         ],
-        positional: None,
         flags: &["--ignore-case", "--all"],
     },
     CommandSpec {
         name: "said",
-        synopsis: "[--session <id>] [--source-id <id>] [--cwd <text>] [--app claude|codex|other] [--query <text>]... [--ignore-case] [--from <time>] [--to <time>] [--order desc|asc] [--limit <n>] [--offset <n>] [--max-chars <n>] [--format json|text] [--include-imported] [--context]",
+        synopsis: "[--session <id>] [--source-id <id>] [--cwd <text>] [--app codex|other] [--query <text>]... [--ignore-case] [--from <time>] [--to <time>] [--order desc|asc] [--limit <n>] [--offset <n>] [--max-chars <n>] [--format json|text] [--include-imported] [--context]",
         summary: "List the person's own messages, newest first",
         details: &[
             "  --query <text>               messages that hold the text; repeat it to look for",
@@ -276,7 +194,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--max-chars",
             "--format",
         ],
-        positional: None,
         flags: &["--ignore-case", "--include-imported", "--context"],
     },
     CommandSpec {
@@ -288,7 +205,6 @@ const COMMANDS: &[CommandSpec] = &[
             "                               and tool calls, and the compactions",
         ],
         values: &["--corpus", "--source-id", "--session"],
-        positional: None,
         flags: &["--brief"],
     },
     CommandSpec {
@@ -297,7 +213,6 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "Find the records that contain a literal text, oldest first",
         details: SEARCH_COMMAND_DETAILS,
         values: SEARCH_COMMAND_VALUES,
-        positional: None,
         flags: &["--raw", "--ignore-case"],
     },
     CommandSpec {
@@ -306,7 +221,6 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "Show on which dates a literal text appears",
         details: SEARCH_DETAILS,
         values: SEARCH_VALUES,
-        positional: None,
         flags: &["--raw", "--ignore-case"],
     },
     CommandSpec {
@@ -328,7 +242,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--limit",
             "--offset",
         ],
-        positional: None,
         flags: &["--rebuild"],
     },
     CommandSpec {
@@ -345,7 +258,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--after",
             "--format",
         ],
-        positional: None,
         flags: &[],
     },
     CommandSpec {
@@ -368,7 +280,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--prefix",
             "--limit",
         ],
-        positional: None,
         flags: &[],
     },
     CommandSpec {
@@ -377,7 +288,6 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "Find the commit ids mentioned in the records and resolve them with Git",
         details: &[],
         values: &["--corpus", "--repo", "--from", "--to", "--limit", "--offset"],
-        positional: None,
         flags: &[],
     },
     CommandSpec {
@@ -392,79 +302,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--label",
             "--source-computer",
         ],
-        positional: None,
-        flags: &[],
-    },
-    CommandSpec {
-        name: "ask",
-        synopsis: "<question> [--quick] [--no-sweep] [--api <name>] [--cwd <text>] [--from <time>] [--to <time>] [--term <text>]... [--no-api] [--format json|text]",
-        summary: "Answer a question about past work from the records, with quotes (through a model's API)",
-        details: ASK_DETAILS,
-        values: &[
-            "--corpus",
-            "--cwd",
-            "--from",
-            "--to",
-            "--term",
-            "--format",
-            "--plan-model",
-            "--screen-model",
-            "--draft-model",
-            "--answer-model",
-            "--effort",
-            "--keep",
-            "--person-per-term",
-            "--agent-per-term",
-            "--candidates",
-            "--sweep-limit",
-            "--delivery",
-            "--agent-select",
-            "--export",
-            "--api",
-            "--api-url",
-            "--api-key-env",
-            "--strong-model",
-            "--cheap-model",
-        ],
-        positional: Some("<question>"),
-        flags: &[
-            "--quick",
-            "--no-api",
-            "--no-sweep",
-            "--no-sweep-context",
-            "--no-sweep-chunks",
-            "--turn-replies",
-            "--evidence-only",
-        ],
-    },
-    CommandSpec {
-        name: "ask-setup",
-        synopsis: "[--no-open]",
-        summary: "Open a page on this computer to choose the API, key, and models `ask` uses",
-        details: &[
-            "  --no-open                    print the page's address without opening a browser",
-            "",
-            "The page checks a key with the service's model list, which costs nothing, and saves",
-            "the service, the key, and the models as Windows user environment variables, from",
-            "Windows or from WSL. `ask` reads them there itself, also in a program started before",
-            "they were saved; a flag or a variable set in the environment comes first. Elsewhere,",
-            "the page shows the variables to set.",
-        ],
-        values: &[],
-        positional: None,
-        flags: &["--no-open"],
-    },
-    CommandSpec {
-        name: "ask-usage",
-        synopsis: "[--format json|text]",
-        summary: "Show what `ask` has spent, from its ledger",
-        details: &[
-            "  --format json|text           one JSON object (default) or text",
-            "",
-            "Set EBIRA_ASK_BUDGET_USD to see what is left of a credit.",
-        ],
-        values: &["--format"],
-        positional: None,
         flags: &[],
     },
 ];
@@ -475,7 +312,7 @@ fn command_spec(name: &str) -> Option<&'static CommandSpec> {
 
 fn usage() -> String {
     let mut text = format!(
-        "ebira {}: search and recover Claude Code and Codex conversations from their JSONL logs\n\n\
+        "ebira {}: search and recover Codex conversations from their JSONL logs\n\n\
          usage: ebira <command> [options]\n\ncommands:\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -484,7 +321,7 @@ fn usage() -> String {
     }
     text.push_str(
         "\nThe commands that read a corpus take --corpus <dir> (default: $EBIRA_CORPUS, else the\n\
-         platform data directory). Every command writes one JSON object. `ebira help <command>`\n\
+         platform data directory). Results are JSON by default. `ebira help <command>`\n\
          lists its options.",
     );
     text
@@ -551,12 +388,14 @@ fn one_option(args: &[String], name: &str) -> io::Result<String> {
 }
 
 fn corpus_path(args: &[String]) -> io::Result<PathBuf> {
-    option_values(args, "--corpus")
-        .into_iter()
-        .next()
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(default_corpus_path)
+    match option_values(args, "--corpus").as_slice() {
+        [] => default_corpus_path(),
+        [path] if !path.trim().is_empty() => Ok(PathBuf::from(path)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--corpus needs one nonempty directory",
+        )),
+    }
 }
 
 fn default_corpus_path() -> io::Result<PathBuf> {
@@ -597,33 +436,6 @@ fn data_dir() -> Option<PathBuf> {
     }
 }
 
-/// Where `ask` keeps its spending ledger (`usage.tsv`) and each request's files while it runs
-/// (`tmp`): `ask` in the data directory, apart from any corpus.
-fn ask_dir() -> io::Result<PathBuf> {
-    data_dir().map(|path| path.join("ask")).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "no data directory for the ask ledger: LOCALAPPDATA (Windows) or HOME is not set",
-        )
-    })
-}
-
-/// `EBIRA_ASK_BUDGET_USD`, the credit `ask-usage` counts the spending against, if set.
-fn ask_budget() -> io::Result<Option<f64>> {
-    let Some(value) = std::env::var("EBIRA_ASK_BUDGET_USD")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-    value.trim().parse::<f64>().map(Some).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("EBIRA_ASK_BUDGET_USD must be a number of dollars, got {value}"),
-        )
-    })
-}
-
 /// `--format json` (the default) or `--format text`: whether the result is text.
 fn text_format(args: &[String]) -> io::Result<bool> {
     match option_values(args, "--format")
@@ -638,181 +450,6 @@ fn text_format(args: &[String]) -> io::Result<bool> {
             format!("--format must be json or text, got {}", value),
         )),
     }
-}
-
-/// A number option bounded to `low..=high`.
-fn bounded_number(
-    args: &[String],
-    name: &str,
-    default: usize,
-    low: usize,
-    high: usize,
-) -> io::Result<usize> {
-    let value = number_option(args, name, default)?;
-    if (low..=high).contains(&value) {
-        Ok(value)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} must be from {} to {}, got {}", name, low, high, value),
-        ))
-    }
-}
-
-/// The service `ask` sends its requests to, and its models. Each comes from its flag, else from
-/// its variable in this process (set even to nothing, it wins: the default then applies), else
-/// from what `ebira ask-setup` saved. A step's own model flag comes after all of them.
-fn ask_service(args: &[String], options: &mut ask::Options) -> io::Result<()> {
-    let setting = |flag: &str, variable: &str| {
-        option_values(args, flag)
-            .into_iter()
-            .next()
-            .or_else(|| match std::env::var_os(variable) {
-                Some(value) => Some(value.to_string_lossy().into_owned()),
-                None => ask::saved_setting(variable),
-            })
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-    options.endpoint = ask::Endpoint::named(
-        setting("--api", "EBIRA_ASK_API")
-            .as_deref()
-            .unwrap_or("anthropic"),
-        setting("--api-url", "EBIRA_ASK_API_URL").as_deref(),
-        setting("--api-key-env", "EBIRA_ASK_API_KEY_ENV").as_deref(),
-    )
-    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    // The strong model plans and answers, the cheap one screens and drafts; --quick has the
-    // cheap one do everything.
-    let quick = has_flag(args, "--quick");
-    let strong = setting("--strong-model", "EBIRA_ASK_STRONG_MODEL");
-    let cheap = setting("--cheap-model", "EBIRA_ASK_CHEAP_MODEL");
-    let planner = if quick { &cheap } else { &strong };
-    if let Some(model) = planner {
-        options.plan_model = model.clone();
-        options.answer_model = model.clone();
-    }
-    if let Some(model) = &cheap {
-        options.screen_model = model.clone();
-        if options.draft_model.is_some() {
-            options.draft_model = Some(model.clone());
-        }
-    }
-    if options.endpoint.name == "anthropic" {
-        return Ok(());
-    }
-    // The defaults are Claude models: another API needs its own named, before anything is sent.
-    let named = |flag: &str| !option_values(args, flag).is_empty();
-    let unnamed: Vec<&str> = [
-        ("--plan-model", planner.is_some()),
-        ("--answer-model", planner.is_some()),
-        ("--screen-model", cheap.is_some()),
-        ("--draft-model", quick || cheap.is_some()),
-    ]
-    .into_iter()
-    .filter(|(flag, covered)| !covered && !named(flag))
-    .map(|(flag, _)| flag)
-    .collect();
-    if unnamed.is_empty() {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "--api {} needs its models named: {} (or each step's: {}), or choose them once with \
-             `ebira ask-setup`",
-            options.endpoint.name,
-            if quick {
-                "--cheap-model <id>"
-            } else {
-                "--strong-model <id> and --cheap-model <id>"
-            },
-            unnamed.join(", ")
-        ),
-    ))
-}
-
-fn ask_options(args: &[String], question: String) -> io::Result<ask::Options> {
-    let mut options = if has_flag(args, "--quick") {
-        ask::Options::quick(question)
-    } else {
-        ask::Options::thorough(question)
-    };
-    let from = option_values(args, "--from").into_iter().next();
-    let to = option_values(args, "--to").into_iter().next();
-    // Read now, so that a bad date fails before anything is spent.
-    time::Range::parse(from.as_deref(), to.as_deref(), 0)?;
-    options.filters = ask::Filters {
-        cwd: option_values(args, "--cwd").into_iter().next(),
-        from,
-        to,
-    };
-    options.terms = option_values(args, "--term");
-    options.no_api = has_flag(args, "--no-api");
-    options.text_format = text_format(args)?;
-    if !options.no_api {
-        ask_service(args, &mut options)?;
-    }
-    for (name, model) in [
-        ("--plan-model", &mut options.plan_model),
-        ("--screen-model", &mut options.screen_model),
-        ("--answer-model", &mut options.answer_model),
-    ] {
-        if let Some(value) = option_values(args, name).into_iter().next() {
-            *model = value;
-        }
-    }
-    if let Some(model) = option_values(args, "--draft-model").into_iter().next() {
-        options.draft_model = Some(model);
-    }
-    if let Some(effort) = option_values(args, "--effort").into_iter().next() {
-        check_name(
-            "--effort",
-            &effort,
-            &["low", "medium", "high", "xhigh", "max"],
-        )?;
-        options.effort = effort;
-    }
-    options.keep = bounded_number(args, "--keep", options.keep, 1, 120)?;
-    options.person_per_term =
-        bounded_number(args, "--person-per-term", options.person_per_term, 1, 400)?;
-    options.agent_per_term =
-        bounded_number(args, "--agent-per-term", options.agent_per_term, 0, 400)?;
-    options.candidates = bounded_number(args, "--candidates", options.candidates, 1, 2000)?;
-    // The sweep screens with the API: without it, only the strings are searched.
-    options.sweep = !has_flag(args, "--no-sweep") && !options.no_api;
-    options.sweep_limit = bounded_number(args, "--sweep-limit", options.sweep_limit, 1, 100_000)?;
-    options.sweep_context = !has_flag(args, "--no-sweep-context");
-    options.sweep_chunks = !has_flag(args, "--no-sweep-chunks");
-    options.turn_replies = has_flag(args, "--turn-replies");
-    options.evidence_only = has_flag(args, "--evidence-only");
-    if let Some(value) = option_values(args, "--delivery").into_iter().next() {
-        check_name("--delivery", &value, &["current", "spread"])?;
-        options.delivery = if value == "spread" {
-            ask::Delivery::Spread
-        } else {
-            ask::Delivery::Current
-        };
-    }
-    if let Some(value) = option_values(args, "--agent-select").into_iter().next() {
-        check_name("--agent-select", &value, &["newest", "idf", "all"])?;
-        options.agent_select = match value.as_str() {
-            "idf" => ask::AgentSelect::Idf,
-            "all" => ask::AgentSelect::All,
-            _ => ask::AgentSelect::Newest,
-        };
-    }
-    options.export = option_values(args, "--export")
-        .into_iter()
-        .next()
-        .map(std::path::PathBuf::from);
-    if options.no_api && options.terms.iter().all(|term| term.trim().is_empty()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--no-api needs --term: choosing search strings takes the API",
-        ));
-    }
-    Ok(options)
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -843,35 +480,11 @@ fn optional_number_option(args: &[String], name: &str) -> io::Result<Option<usiz
     })
 }
 
-/// The argument given without an option name, for a command that takes one.
-fn positional_value(spec: &CommandSpec, args: &[String]) -> Option<String> {
-    spec.positional?;
-    let mut index = 1;
-    while index < args.len() {
-        let argument = &args[index];
-        if spec.values.contains(&argument.as_str()) {
-            index += 2;
-            continue;
-        }
-        if !argument.starts_with("--") {
-            return Some(argument.clone());
-        }
-        index += 1;
-    }
-    None
-}
-
 fn validate_options(spec: &CommandSpec, args: &[String]) -> io::Result<()> {
     let mut index = 1;
-    let mut positional_seen = false;
     while index < args.len() {
         let argument = &args[index];
         if spec.flags.contains(&argument.as_str()) {
-            index += 1;
-            continue;
-        }
-        if spec.positional.is_some() && !positional_seen && !argument.starts_with("--") {
-            positional_seen = true;
             index += 1;
             continue;
         }
@@ -931,13 +544,23 @@ fn run(args: &[String]) -> io::Result<()> {
         _ => {}
     }
     let spec = command_spec(command).ok_or_else(|| unknown_command(command))?;
-    if args[1..]
-        .iter()
-        .any(|argument| argument == "--help" || argument == "-h")
-    {
+    if args.windows(2).any(|pair| {
+        pair[1] == "--help" || (pair[1] == "-h" && !spec.values.contains(&pair[0].as_str()))
+    }) {
         return output::write_line(&command_usage(spec));
     }
     validate_options(spec, args)?;
+    for flag in ["--source", "--rebuild-source"] {
+        if option_values(args, flag)
+            .iter()
+            .any(|value| value.trim().is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{flag} needs a nonempty path"),
+            ));
+        }
+    }
     match command {
         "sync" => sync(args),
         "import" => {
@@ -1020,17 +643,8 @@ fn run(args: &[String]) -> io::Result<()> {
             let _lock = corpus::read_lock(&root)?;
             let offset_minutes = corpus::corpus_offset_minutes(&root)?;
             let (from, to, range) = range_options(args, offset_minutes)?;
-            let app = option_values(args, "--app").into_iter().next();
-            if let Some(app) = app.as_deref() {
-                if !matches!(app, "claude" | "codex" | "other") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("--app must be claude, codex, or other, got {}", app),
-                    ));
-                }
-            }
             let request = sessions::SessionsRequest {
-                app,
+                app: app_option(args)?,
                 cwd: option_values(args, "--cwd").into_iter().next(),
                 query: option_values(args, "--query").into_iter().next(),
                 fold_ascii_case: has_flag(args, "--ignore-case"),
@@ -1055,7 +669,7 @@ fn run(args: &[String]) -> io::Result<()> {
                 session: option_values(args, "--session").into_iter().next(),
                 source_id: option_values(args, "--source-id").into_iter().next(),
                 cwd: option_values(args, "--cwd").into_iter().next(),
-                app: option_values(args, "--app").into_iter().next(),
+                app: app_option(args)?,
                 queries: option_values(args, "--query"),
                 fold_ascii_case: has_flag(args, "--ignore-case"),
                 from,
@@ -1084,14 +698,6 @@ fn run(args: &[String]) -> io::Result<()> {
                 include_imported: has_flag(args, "--include-imported"),
                 context: has_flag(args, "--context"),
             };
-            if let Some(app) = request.app.as_deref() {
-                if !matches!(app, "claude" | "codex" | "other") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("--app must be claude, codex, or other, got {}", app),
-                    ));
-                }
-            }
             said::run(&root, &request)
         }
         "context" => {
@@ -1142,51 +748,17 @@ fn run(args: &[String]) -> io::Result<()> {
         }
         "status" => {
             let root = corpus_path(args)?;
-            let _lock = corpus::read_lock(&root)?;
+            // Status must be available to diagnose a pending rules upgrade.
+            let _lock = corpus::lock_shared(&root)?;
             corpus::status(&root)
-        }
-        "ask" => {
-            let root = corpus_path(args)?;
-            let question = positional_value(spec, args)
-                .map(|question| question.trim().to_string())
-                .filter(|question| !question.is_empty())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "ask needs a question: ebira ask \"<question>\"",
-                    )
-                })?;
-            let options = ask_options(args, question)?;
-            let directory = ask_dir()?;
-            let ledger = ask::usage::Ledger::new(directory.join("usage.tsv"));
-            ask::run(&root, &options, &ledger, directory.join("tmp"))
-        }
-        "ask-setup" => {
-            let directory = ask_dir()?;
-            let ledger = ask::usage::Ledger::new(directory.join("usage.tsv"));
-            ask::setup::run(
-                directory.join("tmp"),
-                &ledger,
-                ask_budget()?,
-                !has_flag(args, "--no-open"),
-            )
-        }
-        "ask-usage" => {
-            let ledger = ask::usage::Ledger::new(ask_dir()?.join("usage.tsv"));
-            let spending = ledger.spending();
-            if text_format(args)? {
-                output::write(&spending.text(ledger.path(), ask_budget()?))
-            } else {
-                output::write_line(&spending.json(ledger.path(), ask_budget()?))
-            }
         }
         _ => Err(unknown_command(command)),
     }
 }
 
 /// `sync` creates the corpus or brings it up to date. The sources are the registered ones plus
-/// any `--source`; a first sync without sources reads the Claude Code and Codex transcript
-/// directories. `--rebuild` with `--source` builds from exactly the given sources.
+/// any `--source`; a first sync without sources reads the Codex transcript
+/// directories. `--rebuild` with `--source` replaces the non-managed inputs.
 ///
 /// The logs are the source of truth. A corpus written in another storage format or under other
 /// reading rules is rebuilt from them in full; otherwise only what the logs gained is read.
@@ -1195,35 +767,42 @@ fn sync(args: &[String]) -> io::Result<()> {
     let _lock = corpus::lock_exclusive(&corpus)?;
     let given = option_values(args, "--source");
     let requested = has_flag(args, "--rebuild");
-    let state = corpus::corpus_state(&corpus);
+    let state = corpus::corpus_state(&corpus)?;
+    if state == corpus::CorpusState::Interrupted && given.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "unfinished sync without a committed catalog. Choose the intended logs with `ebira sync --source <path>`"));
+    }
     let exists = state != corpus::CorpusState::Missing;
     let rebuild_cause = match state {
         _ if requested => Some("requested"),
+        corpus::CorpusState::Interrupted => Some("interrupted"),
         corpus::CorpusState::FormatChanged => Some("format_changed"),
         corpus::CorpusState::RulesChanged => Some("rules_changed"),
         _ => None,
     };
-    let mut sources = if requested && !given.is_empty() {
-        given.clone()
-    } else {
-        let mut sources = if exists {
-            corpus::registered_sources(&corpus)?
+    let mut sources =
+        if (requested || state == corpus::CorpusState::Interrupted) && !given.is_empty() {
+            given.clone()
         } else {
-            Vec::new()
-        };
-        for source in &given {
-            if !sources.contains(source) {
-                sources.push(source.clone());
+            let mut sources = if exists {
+                corpus::registered_sources(&corpus)?
+            } else {
+                Vec::new()
+            };
+            for source in &given {
+                if !sources.contains(source) {
+                    sources.push(source.clone());
+                }
             }
-        }
-        sources
-    };
+            sources
+        };
     let mut detected = Vec::new();
     if sources.is_empty() && !exists {
         detected = corpus::default_sources();
         sources = detected.clone();
     }
     let managed = imports::inventory(&corpus)?;
+    managed.check_for_sync()?;
     for source in managed.source_inputs() {
         if !sources.contains(&source) {
             sources.push(source);
@@ -1232,8 +811,12 @@ fn sync(args: &[String]) -> io::Result<()> {
     if sources.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "no sources: no Claude Code or Codex transcripts were found in their default \
-             directories; name the logs with --source <path>",
+            if exists {
+                "no supported sources remain in this corpus. Choose the logs to index with `ebira sync --source <path>`"
+            } else {
+                "no sources: no Codex transcripts were found in the default \
+                 directories; name the logs with --source <path>"
+            },
         ));
     }
     let report = corpus::build_with_preview(
@@ -1303,8 +886,6 @@ fn search_request(
         raw: has_flag(args, "--raw"),
         fold_ascii_case: has_flag(args, "--ignore-case"),
         newest_first: order_option(args, false)?,
-        // `search` lists every record that holds the text, imported copies included.
-        skip_imported: false,
         text_format: text_format(args)?,
     })
 }
@@ -1359,6 +940,14 @@ fn check_name(option: &str, value: &str, names: &[&str]) -> io::Result<()> {
         io::ErrorKind::InvalidInput,
         format!("{} must be {}, got {}", option, names.join("|"), value),
     ))
+}
+
+fn app_option(args: &[String]) -> io::Result<Option<String>> {
+    let app = option_values(args, "--app").into_iter().next();
+    if let Some(value) = &app {
+        check_name("--app", value, &corpus::SUPPORTED_APPS)?;
+    }
+    Ok(app)
 }
 
 fn kind_option(args: &[String]) -> io::Result<Option<String>> {

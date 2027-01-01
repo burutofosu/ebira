@@ -10,9 +10,9 @@ const EBIRA: &str = env!("CARGO_BIN_EXE_ebira");
 
 const SESSION: &str = "8a1d3c5e-2b4f-4d6a-9c8e-1f3b5d7a9c2e";
 
-fn record(uuid: &str, time: &str, text: &str) -> String {
+fn record(turn_id: &str, time: &str, text: &str) -> String {
     format!(
-        r#"{{"type":"user","sessionId":"{SESSION}","uuid":"{uuid}","timestamp":"2026-09-20T{time}Z","cwd":"/work/app","message":{{"role":"user","content":"{text}"}}}}"#
+        r#"{{"timestamp":"2026-09-20T{time}Z","type":"event_msg","payload":{{"type":"user_message","turn_id":"{turn_id}","message":"{text}"}}}}"#
     ) + "\n"
 }
 
@@ -28,7 +28,7 @@ impl Logs {
         let root =
             std::env::temp_dir().join(format!("ebira-rewritten-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let folder = root.join(".claude").join("projects").join("app");
+        let folder = root.join(".codex").join("sessions").join("app");
         std::fs::create_dir_all(&folder).expect("create project folder");
         let log = folder.join(format!("{SESSION}.jsonl"));
         std::fs::write(&log, records.concat()).expect("write transcript");
@@ -49,7 +49,6 @@ impl Logs {
             .args(["--corpus", &self.corpus])
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)
-            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env_remove("EBIRA_CORPUS")
             .env_remove("EBIRA_TZ_OFFSET")
@@ -169,4 +168,18 @@ fn a_log_only_appended_to_is_read_on_from_where_the_corpus_stopped() {
     let sync = logs.run(&["sync"]);
     assert!(sync.contains("\"sources_appended\":1"), "{sync}");
     assert!(logs.find("on deploy").is_some());
+}
+
+#[test]
+fn an_equal_length_edit_in_the_middle_is_detected_even_at_the_same_time() {
+    let before = record("m", "01:00:00", "old-middle");
+    let after = record("m", "01:00:00", "new-middle");
+    let padding = record("p", "01:01:00", "padding").repeat(12);
+    let logs = Logs::new("same-time", &[&padding, &before, &padding]);
+    assert_eq!(before.len(), after.len());
+    logs.rewrite_in_place(padding.len(), &after, &record("end", "01:02:00", "tail"));
+    assert!(logs.run(&["sync"]).contains("\"sources_appended\":0"));
+    assert!(logs.find("old-middle").is_none());
+    assert!(logs.find("new-middle").is_some());
+    assert!(logs.find("tail").is_some());
 }

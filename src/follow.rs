@@ -1,7 +1,6 @@
 //! Follow one transcript and return the next messages written to it.
 //!
-//! An agent whose conversation is recorded by Claude Code or Codex can watch
-//! the other agent's transcript directly: no shared folder, no transcription.
+//! A Codex agent can watch another thread's transcript directly.
 //! The command reads only the raw JSONL of one source, from a byte boundary,
 //! and returns complete records that carry a message from the requested sender.
 //! It reads them with the corpus's own `LogReader`, from the state the corpus
@@ -14,14 +13,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::core::{human_text_from_body, persons_message, PersonsMessage, SeenMessages};
+use crate::core::{human_text_from_body, persons_message, PersonsMessage, SeenMessages, Sender};
 use crate::corpus::{self, LogReader, ReadRecord, SourceEntry};
-use crate::jsonl::{Field, ScalarKind};
+use crate::jsonl::Field;
 use crate::logfile::{self, LogFile};
 use crate::{json, output};
 
@@ -72,14 +71,37 @@ pub fn run(root: &Path, request: &FollowRequest) -> io::Result<()> {
     let mut size = transcript_len(path)?;
     let start = request.after_byte.unwrap_or(size).min(size);
     let mut cursor = align_to_line_start(path, start, size)?;
+    // At a live tail, return only a boundary we can resume from. If the writer has
+    // not finished a record, the next scan must read it again from its first byte.
+    if !compressed && cursor == size {
+        cursor = complete_prefix(path, size)?;
+    }
     let mut seen = seen_before(&catalog, path, cursor, size)?;
     // Made once the transcript holds a complete record, so the agent that writes it is known
     // before any message is classified.
     let mut reader = None;
-    let deadline = Instant::now() + Duration::from_secs(request.seconds);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(request.seconds))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--seconds is too large"))?;
     loop {
         if reader.is_none() {
             reader = corpus::log_reader_at(&catalog, path, cursor)?;
+            if let Some((reader, _)) = &reader {
+                // The bounded look-back can start after the turn or session marker.
+                // The reader at the cursor knows the actual boundary in that case.
+                let checkpoint = reader.checkpoint();
+                if let Some(active) = checkpoint.active_session {
+                    if let Some(last) = checkpoint
+                        .reducer
+                        .sessions
+                        .into_iter()
+                        .find(|state| state.session == active)
+                    {
+                        seen.session = active;
+                        seen.turn = last.turn;
+                    }
+                }
+            }
         }
         let (messages, next) = match reader.as_mut() {
             Some((reader, lines)) => scan(path, size, reader, lines, cursor, &mut seen, request)?,
@@ -235,7 +257,7 @@ fn modified_ms(metadata: &fs::Metadata) -> u64 {
 const LOOK_BACK_LINES: usize = 16;
 const LOOK_BACK_BYTES: u64 = 1024 * 1024;
 
-/// The person's messages in the last lines before `cursor`. Codex can write one message as two
+/// Messages in the last lines before `cursor`. Codex can write one message as two
 /// records, an event and a response item, one after the other; when an earlier call returned
 /// the first, the second is a copy, and is known as one from these lines.
 fn seen_before(
@@ -243,8 +265,8 @@ fn seen_before(
     path: &Path,
     cursor: u64,
     size: u64,
-) -> io::Result<SeenMessages> {
-    let mut seen = SeenMessages::default();
+) -> io::Result<Seen> {
+    let mut seen = Seen::default();
     if cursor == 0 {
         return Ok(seen);
     }
@@ -264,16 +286,7 @@ fn seen_before(
         }
         let record = reader.read(&line, position, read.oversized);
         position += read.total_len;
-        let meta = &record.event.meta;
-        if persons_message(meta.sender.as_str(), &meta.via).is_some() {
-            let (text, _) = human_text_from_body(&record.event.body);
-            seen.first(
-                meta.timestamp.as_deref().unwrap_or(""),
-                &text,
-                &meta.via,
-                meta.call_id.as_deref().unwrap_or(""),
-            );
-        }
+        seen.observe(&record);
     }
     Ok(seen)
 }
@@ -307,6 +320,23 @@ fn start_of_last_lines(
     }
 }
 
+/// The last newline may be arbitrarily far back in a large partial record.
+fn complete_prefix(path: &Path, mut end: u64) -> io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0u8; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let block = &mut buffer[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(block)?;
+        if let Some(index) = block.iter().rposition(|&b| b == b'\n') {
+            return Ok(start + index as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
 /// Move a caller-supplied boundary forward to the start of the next line, in a transcript of
 /// `size` bytes.
 fn align_to_line_start(path: &Path, cursor: u64, size: u64) -> io::Result<u64> {
@@ -316,7 +346,7 @@ fn align_to_line_start(path: &Path, cursor: u64, size: u64) -> io::Result<u64> {
     if cursor >= size {
         return Ok(size);
     }
-    let mut file = LogFile::open_at(path, cursor - 1)?;
+    let mut file = LogFile::open_at(path, cursor - 1)?.take(size - cursor + 1);
     let mut previous = [0u8; 1];
     file.read_exact(&mut previous)?;
     if previous[0] == b'\n' {
@@ -348,7 +378,7 @@ fn scan(
     reader: &mut LogReader,
     lines: &mut u64,
     cursor: u64,
-    seen: &mut SeenMessages,
+    seen: &mut Seen,
     request: &FollowRequest,
 ) -> io::Result<(Vec<Message>, u64)> {
     if size <= cursor {
@@ -387,38 +417,80 @@ fn value<'a>(fields: &'a [Field], path: &str) -> Option<&'a str> {
         .map(|field| field.value.as_str())
 }
 
-/// A message in either transcript format, from the sender the corpus gives it.
-///
-/// Codex: `/type = response_item`, `/payload/type = message`, text parts under
-/// `/payload/content/<n>/text`. Claude Code: `/type = assistant|user`, text
-/// parts under `/message/content/<n>/text` whose type is `text`, or a plain
-/// string content; a prompt typed while the agent was working is a
-/// `queued_command` attachment with the text in `/attachment/prompt`. The
-/// person's messages are those `said` lists (`core::persons_message`), with the
-/// text `said` shows: without the blocks the tools inject, and imported copies
-/// only for `--sender any`.
-/// The message a record carries, from the sender the corpus gives it.
-///
-/// The person's messages are the records `core::persons_message` names, in
-/// whatever shape the log writes them, with the text `said` shows: without the
-/// blocks the tools inject, listed once when written twice (`SeenMessages`),
-/// and imported copies only for `--sender any`. The other senders' messages are
-/// the records that carry one in either format: in Codex `/type =
-/// response_item` with `/payload/type = message` and text parts under
-/// `/payload/content/<n>/text`; in Claude Code `/type = assistant|user` with
-/// text parts under `/message/content`, or a plain string content, and a prompt
-/// typed while the agent was working, a `queued_command` attachment with the
-/// text in `/attachment/prompt`.
+#[derive(Default)]
+struct Seen {
+    session: String,
+    turn: String,
+    humans: SeenMessages,
+    last_assistant: Option<(bool, String, String)>,
+}
+
+impl Seen {
+    /// The two native representations can arrive on different calls to follow.
+    fn observe(&mut self, record: &ReadRecord) -> Option<(String, usize)> {
+        let meta = &record.event.meta;
+        let session = meta.session.as_deref().unwrap_or_default();
+        let turn = meta.turn.as_deref().unwrap_or_default();
+        if self.session != session || self.turn != turn {
+            *self = Self {
+                session: session.to_owned(),
+                turn: turn.to_owned(),
+                ..Self::default()
+            };
+        }
+        let timestamp = meta.timestamp.as_deref().unwrap_or_default();
+        if persons_message(meta.sender.as_str(), &meta.via).is_some() {
+            self.last_assistant = None;
+            let (text, images) = human_text_from_body(&record.event.body);
+            return self
+                .humans
+                .first(
+                    timestamp,
+                    &text,
+                    &meta.via,
+                    meta.call_id.as_deref().unwrap_or(""),
+                )
+                .then_some((text, images));
+        }
+        let text = message_text(&record.fields)?;
+        if meta.sender == Sender::Assistant {
+            let is_event = meta.event_type.as_deref() == Some("agent_message");
+            if self
+                .last_assistant
+                .as_ref()
+                .is_some_and(|(event, time, previous)| {
+                    *event != is_event && timestamp == time && text.trim() == previous
+                })
+            {
+                self.last_assistant = None;
+                return None;
+            }
+            self.last_assistant = Some((is_event, timestamp.to_owned(), text.trim().to_owned()));
+        }
+        Some((text, 0))
+    }
+}
+
+/// Read a Codex message with the same text and deduplication as said. Only the
+/// unfiltered view includes imported copies and messages from every sender.
 fn message(
     record: &ReadRecord,
     request: &FollowRequest,
-    seen: &mut SeenMessages,
+    seen: &mut Seen,
     line: u64,
     byte_start: u64,
     byte_len: u64,
 ) -> Option<Message> {
     let meta = &record.event.meta;
     let persons = persons_message(meta.sender.as_str(), &meta.via);
+    let (text, images) = seen.observe(record)?;
+    if request
+        .session
+        .as_ref()
+        .is_some_and(|session| meta.session.as_ref() != Some(session))
+    {
+        return None;
+    }
     let wanted = match request.sender.as_str() {
         "any" => true,
         "human" => persons == Some(PersonsMessage::Own),
@@ -428,21 +500,6 @@ fn message(
         return None;
     }
     let timestamp = meta.timestamp.clone().unwrap_or_default();
-    let (text, images) = match persons {
-        Some(_) => {
-            let (text, images) = human_text_from_body(&record.event.body);
-            if !seen.first(
-                &timestamp,
-                &text,
-                &meta.via,
-                meta.call_id.as_deref().unwrap_or(""),
-            ) {
-                return None;
-            }
-            (text, images)
-        }
-        None => (message_text(&record.fields)?, 0),
-    };
     if text.trim().is_empty() && images == 0 {
         return None;
     }
@@ -465,32 +522,14 @@ fn message(
 
 /// The text of a record that carries a message of another sender than the person.
 fn message_text(fields: &[Field]) -> Option<String> {
-    Some(match value(fields, "/type")? {
-        "response_item" if value(fields, "/payload/type") == Some("message") => {
-            collect_text(fields, "/payload/content/", &["input_text", "output_text"])
+    match (value(fields, "/type")?, value(fields, "/payload/type")?) {
+        ("event_msg", "agent_message") => {
+            return value(fields, "/payload/message").map(str::to_owned)
         }
-        "assistant" | "user" => plain_or_parts(fields, "/message/content"),
-        "attachment" if value(fields, "/attachment/type") == Some("queued_command") => {
-            plain_or_parts(fields, "/attachment/prompt")
-        }
+        ("response_item", "message") => {}
         _ => return None,
-    })
-}
-
-/// A content value that is either a plain string or an array of text parts.
-fn plain_or_parts(fields: &[Field], content: &str) -> String {
-    let plain = fields
-        .iter()
-        .find(|field| field.path == content && field.kind == ScalarKind::String)
-        .map(|field| field.value.clone());
-    match plain {
-        Some(text) => text,
-        None => collect_text(fields, &format!("{}/", content), &["text"]),
     }
-}
-
-/// Join the text parts of a content array whose part type is one of `kinds`.
-fn collect_text(fields: &[Field], content_prefix: &str, kinds: &[&str]) -> String {
+    let content_prefix = "/payload/content/";
     let mut parts = Vec::new();
     for field in fields {
         let Some(rest) = field.path.strip_prefix(content_prefix) else {
@@ -504,12 +543,12 @@ fn collect_text(fields: &[Field], content_prefix: &str, kinds: &[&str]) -> Strin
         }
         let type_path = format!("{}{}/type", content_prefix, index);
         let part_type = value(fields, &type_path).unwrap_or("");
-        if !kinds.contains(&part_type) {
+        if !matches!(part_type, "input_text" | "output_text") {
             continue;
         }
         parts.push(field.value.as_str());
     }
-    parts.join("\n")
+    Some(parts.join("\n"))
 }
 
 fn print_result(
@@ -574,7 +613,7 @@ mod tests {
         }
     }
 
-    /// A transcript kept outside `.claude` and `.codex`, so its format comes from its records.
+    /// A transcript whose format is inferred from its records.
     fn transcript(name: &str, contents: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "ebira-follow-{}-{}.jsonl",
@@ -589,7 +628,7 @@ mod tests {
     fn follow(path: &Path, cursor: u64, sender: &str) -> Option<(Vec<Message>, u64)> {
         let (mut reader, mut lines) =
             corpus::log_reader_at(&BTreeMap::new(), path, cursor).expect("reader")?;
-        let mut seen = SeenMessages::default();
+        let mut seen = Seen::default();
         Some(
             scan(
                 path,

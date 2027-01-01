@@ -9,15 +9,26 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-pub fn render(root: &Path, source_id: &str, start: u64, bytes: &[u8]) -> io::Result<String> {
+/// Verify every complete indexed record, including the neighbours. A rewritten
+/// record invalidates the entire view. JSON can also request arbitrary byte ranges.
+pub fn verified_view(
+    root: &Path,
+    source_id: &str,
+    start: u64,
+    bytes: &[u8],
+    text_format: bool,
+    prior_hash: u64,
+) -> io::Result<Option<String>> {
     let end = start + bytes.len() as u64;
     // Times are shown at the corpus offset, with it, as `said` and `search` show them.
     let offset_minutes = corpus::corpus_offset_minutes(root)?;
     let mut text = String::new();
     let mut covered = start;
+    let mut verified_through = start;
+    let mut hash = prior_hash;
     let mut records = 0;
     let mut shown = 0;
-    for path in corpus::source_files(root, source_id)? {
+    'segments: for path in corpus::source_files(root, source_id)? {
         let mut reader = BufReader::new(File::open(&path)?);
         let mut line = Vec::new();
         loop {
@@ -28,12 +39,30 @@ pub fn render(root: &Path, source_id: &str, start: u64, bytes: &[u8]) -> io::Res
             let header = format::parse_event_header(&line)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             if header.source_id == source_id && header.byte_start >= end {
-                break;
+                break 'segments;
             }
             let record_end = header.byte_start.saturating_add(header.byte_len);
             let selected =
                 header.source_id == source_id && header.byte_start >= start && record_end <= end;
-            if !selected {
+            let original = if selected {
+                if header.byte_start < verified_through {
+                    return Err(incomplete_range());
+                }
+                let record =
+                    &bytes[(header.byte_start - start) as usize..(record_end - start) as usize];
+                hash = corpus::extend_hash(
+                    hash,
+                    &bytes[(verified_through - start) as usize..(record_end - start) as usize],
+                );
+                verified_through = record_end;
+                if hash != header.prefix_hash || !corpus::still_projected(&header, record) {
+                    return Ok(None);
+                }
+                Some(record)
+            } else {
+                None
+            };
+            let Some(original) = original.filter(|_| text_format) else {
                 let mut body = reader.by_ref().take(header.body_len + 1);
                 io::copy(&mut body, &mut io::sink())?;
                 if body.limit() != 0 {
@@ -43,7 +72,7 @@ pub fn render(root: &Path, source_id: &str, start: u64, bytes: &[u8]) -> io::Res
                     ));
                 }
                 continue;
-            }
+            };
             if header.byte_start != covered {
                 return Err(incomplete_range());
             }
@@ -57,8 +86,6 @@ pub fn render(root: &Path, source_id: &str, start: u64, bytes: &[u8]) -> io::Res
                     "missing event separator",
                 ));
             }
-            let original =
-                &bytes[(header.byte_start - start) as usize..(record_end - start) as usize];
             let fields = jsonl::parse_record(original, header.byte_start).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -121,11 +148,14 @@ pub fn render(root: &Path, source_id: &str, start: u64, bytes: &[u8]) -> io::Res
             }
         }
     }
+    if !text_format {
+        return Ok(Some(text));
+    }
     if records == 0 || covered != end {
         return Err(incomplete_range());
     }
     writeln!(text, "\n# {shown} readable records from {records} original records; reasoning and non-message metadata omitted").unwrap();
-    Ok(text)
+    Ok(Some(text))
 }
 
 fn incomplete_range() -> io::Error {

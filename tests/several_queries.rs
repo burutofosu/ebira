@@ -13,7 +13,6 @@ fn ebira() -> Command {
     command
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS")
         .env_remove("EBIRA_TZ_OFFSET");
@@ -114,27 +113,29 @@ impl Logs {
         let root =
             std::env::temp_dir().join(format!("ebira-several-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let project = root.join(".claude").join("projects").join("C--work-game");
-        let subagents = project.join("s-main").join("subagents");
-        std::fs::create_dir_all(&subagents).expect("create claude directories");
+        let sessions = root.join(".codex").join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create session directory");
         std::fs::write(
-            project.join("s-main.jsonl"),
+            sessions.join("rollout-s-main.jsonl"),
             concat!(
-                r#"{"type":"user","message":{"role":"user","content":"please build the Map with old colors"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:00Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"building the map"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls maps"}}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:01Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"map.txt colors.txt"}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:02Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"user","message":{"role":"user","content":"keep the old colors"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:03Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"user","message":{"role":"user","content":"keep the old colors"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:03Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"kept the colors on the map"}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:04Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"user","message":{"role":"user","content":"now the map legend"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:05Z","cwd":"C:/work/game"}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{"id":"s-main","source":"cli","cwd":"C:/work/game"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"please build the Map with old colors"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"building the map"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"t1","name":"exec_command","arguments":"{\"cmd\":\"ls maps\"}"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"t1","output":"map.txt colors.txt"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"keep the old colors"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:03Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"keep the old colors"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:04Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"kept the colors on the map"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:05Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"now the map legend"}]}}"#, "\n",
             ),
         )
         .expect("write main session");
         std::fs::write(
-            subagents.join("agent-a1.jsonl"),
+            sessions.join("rollout-s-child.jsonl"),
             concat!(
-                r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"Survey the map code"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:06Z","cwd":"C:/work/tools"}"#, "\n",
-                r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"the map code has colors in one table"}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:07Z","cwd":"C:/work/tools"}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:06Z","type":"session_meta","payload":{"id":"s-child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"s-main"}}},"cwd":"C:/work/tools","session_id":"s-main","parent_thread_id":"s-main"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Survey the map code"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:07Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"the map code has colors in one table"}]}}"#, "\n",
             ),
         )
         .expect("write subagent transcript");
@@ -142,7 +143,7 @@ impl Logs {
         run(&[
             "sync",
             "--source",
-            &logs.path(".claude/projects"),
+            &logs.path(".codex/sessions"),
             "--corpus",
             &logs.corpus(),
         ]);

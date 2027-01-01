@@ -13,7 +13,6 @@ fn ebira() -> Command {
     command
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS");
     command
@@ -39,48 +38,44 @@ impl Logs {
     fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("ebira-sender-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let project = root.join(".claude").join("projects").join("C--work-game");
-        let subagents = project.join("s-main").join("subagents");
-        std::fs::create_dir_all(&subagents).expect("create claude directories");
+        let sessions = root.join(".codex").join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create session directory");
         std::fs::write(
-            project.join("s-main.jsonl"),
+            sessions.join("rollout-s-main.jsonl"),
             concat!(
-                r#"{"type":"user","message":{"role":"user","content":"please build the map"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:00Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"on it"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:01Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:02Z"}"#, "\n",
-                r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"also check the docs"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:03Z"}"#, "\n",
-                r#"{"type":"user","message":{"role":"user","content":"<task-notification><status>completed</status></task-notification>"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:04Z"}"#, "\n",
-                r#"{"type":"system","subtype":"compact_boundary","sessionId":"s-main","timestamp":"2026-09-01T00:00:05Z"}"#, "\n",
-                r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:06Z"}"#, "\n",
-                r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>ctx-only</system-reminder>"},{"type":"text","text":"keep the old colors"}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:07Z","cwd":"C:/work/game"}"#, "\n",
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"kept the colors"}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:08Z","cwd":"C:/work/game"}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{"id":"s-main","source":"cli","cwd":"C:/work/game"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"please build the map"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"on it"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"t1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"t1","output":"a.txt"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"also check the docs"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:04Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<subagent_notification>completed</subagent_notification>"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:05Z","type":"compacted","payload":{"message":"compaction marker: a map is in progress"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:07Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ctx-only</environment_context>"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:07Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"keep the old colors"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:08Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"kept the colors"}]}}"#, "\n",
             ),
         )
         .expect("write main session");
         std::fs::write(
-            subagents.join("agent-a1.jsonl"),
+            sessions.join("rollout-s-child.jsonl"),
             concat!(
-                r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"Survey the parser"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:02.500Z"}"#, "\n",
-                r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"surveyed"}]},"sessionId":"s-main","timestamp":"2026-09-01T00:00:02.600Z"}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:02.500Z","type":"session_meta","payload":{"id":"s-child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"s-main"}}},"cwd":"C:/work/game","session_id":"s-main","parent_thread_id":"s-main"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:02.500Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Survey the parser"}]}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:02.600Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"surveyed"}]}}"#, "\n",
             ),
         )
         .expect("write subagent transcript");
-        let copy = root.join(".claude").join("projects").join("C--work-copy");
-        std::fs::create_dir_all(&copy).expect("create copy directory");
         std::fs::write(
-            copy.join("s-copy.jsonl"),
+            sessions.join("rollout-s-copy.jsonl"),
             concat!(
-                r#"{"type":"user","message":{"role":"user","content":"please build the map"},"sessionId":"s-copy","timestamp":"2026-09-01T00:00:00Z","cwd":"C:/work/other"}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{"id":"s-main","source":"cli","cwd":"C:/work/other"}}"#, "\n",
+                r#"{"timestamp":"2026-09-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"please build the map"}]}}"#, "\n",
             ),
         )
         .expect("write copied session");
 
-        let codex = root
-            .join(".codex")
-            .join("sessions")
-            .join("2026")
-            .join("09")
-            .join("01");
+        let codex = sessions.join("2026").join("09").join("01");
         std::fs::create_dir_all(&codex).expect("create codex directories");
         std::fs::write(
             codex.join("rollout-2026-09-01T01-00-00-c-top.jsonl"),
@@ -114,7 +109,6 @@ impl Logs {
                 r#"{"timestamp":"2026-09-01T02:00:00Z","type":"session_meta","payload":{"id":"c-import","originator":"Codex Desktop","source":"vscode","cwd":"C:/work/game"}}"#, "\n",
                 r#"{"timestamp":"2026-09-01T02:00:00.100Z","type":"event_msg","payload":{"type":"task_started","turn_id":"external-import-turn-1"}}"#, "\n",
                 r#"{"timestamp":"2026-09-01T02:00:00.100Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"please build the map"}]}}"#, "\n",
-                r#"{"timestamp":"2026-09-01T02:00:00.100Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"This session is being continued from a previous conversation that ran out of context."}]}}"#, "\n",
             ),
         )
         .expect("write imported codex thread");
@@ -122,8 +116,6 @@ impl Logs {
         let logs = Self { root };
         run(&[
             "sync",
-            "--source",
-            &logs.path(".claude/projects"),
             "--source",
             &logs.path(".codex/sessions"),
             "--corpus",
@@ -155,8 +147,8 @@ const NOT_THE_PERSON: &[&str] = &[
     "Survey the parser",
     "audit the parser",
     "Answer in one line",
-    "being continued",
-    "task-notification",
+    "compaction marker",
+    "subagent_notification",
     "environment_context",
     "ctx-only",
     "tabs",
@@ -180,23 +172,19 @@ fn said_lists_only_what_the_person_sent() {
     assert!(said.contains("\"total_messages\":4"), "{said}");
     assert!(said.contains("\"copies_skipped\":1"), "{said}");
     assert!(said.contains("\"imported_skipped\":1"), "{said}");
-    assert!(said.contains("\"via\":\"queued\""), "{said}");
+    assert!(said.contains("\"via\":\"typed\""), "{said}");
     let with_imports = run(&["said", "--corpus", &logs.corpus(), "--include-imported"]);
     assert!(
         with_imports.contains("\"total_messages\":5")
             && with_imports.contains("\"via\":\"imported\""),
         "an imported copy is the person's words with the import time: {with_imports}"
     );
-    assert!(
-        !with_imports.contains("being continued"),
-        "a summary imported without its flag is still a summary: {with_imports}"
-    );
     let newest = said.find("shrink the timeline").expect("codex message");
     let oldest = said.find("please build the map").expect("first message");
     assert!(newest < oldest, "said lists the newest first: {said}");
 
     let codex = run(&["said", "--corpus", &logs.corpus(), "--app", "codex"]);
-    assert!(codex.contains("\"total_messages\":1"), "{codex}");
+    assert!(codex.contains("\"total_messages\":4"), "{codex}");
     let project = run(&["said", "--corpus", &logs.corpus(), "--cwd", "work/game"]);
     assert!(
         project.contains("\"total_messages\":4") && project.contains("shrink the timeline"),
@@ -260,7 +248,8 @@ fn search_filters_by_sender() {
         "agent",
     ]);
     assert!(
-        agents.contains("\"via\":\"subagent_prompt\"")
+        agents.contains("Survey the parser")
+            && agents.contains("audit the parser")
             && agents.contains("\"via\":\"codex_child\""),
         "{agents}"
     );
@@ -269,7 +258,7 @@ fn search_filters_by_sender() {
         "--corpus",
         &logs.corpus(),
         "--query",
-        "continued",
+        "compaction marker",
         "--kind",
         "summary",
     ]);
@@ -300,7 +289,7 @@ fn resume_by_session_uses_the_main_transcript() {
     assert!(!resumed.contains("ambiguous_current_session"), "{resumed}");
     assert!(
         resumed.contains("\"source_path\":")
-            && !resumed.contains("agent-a1.jsonl\",\"source_disposition\""),
+            && !resumed.contains("rollout-s-child.jsonl\",\"source_disposition\""),
         "{resumed}"
     );
     assert!(resumed.contains("\"latest_human_message\":{"), "{resumed}");
@@ -326,10 +315,14 @@ fn resume_by_session_uses_the_main_transcript() {
     ] {
         assert!(brief.contains(text), "brief misses {text:?}: {brief}");
     }
-    for text in ["being continued", "task-notification", "Survey the parser"] {
+    for text in [
+        "compaction marker",
+        "subagent_notification",
+        "Survey the parser",
+    ] {
         assert!(!brief.contains(text), "brief includes {text:?}: {brief}");
     }
-    assert!(brief.contains("\"name\":\"Bash\""), "{brief}");
+    assert!(brief.contains("\"name\":\"exec_command\""), "{brief}");
 
     // A Codex child thread records its parent's session id; the parent's own rollout wins.
     let thread = run(&[
@@ -351,7 +344,7 @@ fn resume_by_session_uses_the_main_transcript() {
 #[test]
 fn follow_returns_messages_from_the_requested_sender() {
     let logs = Logs::new("follow");
-    let claude = logs.path(".claude/projects/C--work-game/s-main.jsonl");
+    let main = logs.path(".codex/sessions/rollout-s-main.jsonl");
     let follow = |source: &str, sender: &str| {
         run(&[
             "follow",
@@ -367,7 +360,7 @@ fn follow_returns_messages_from_the_requested_sender() {
             sender,
         ])
     };
-    let human = follow(&claude, "human");
+    let human = follow(&main, "human");
     assert!(
         human.contains("\"disposition\":\"received\"")
             && human.contains("\"sender\":\"human\"")
@@ -375,18 +368,23 @@ fn follow_returns_messages_from_the_requested_sender() {
             && human.contains("keep the old colors"),
         "{human}"
     );
-    // A prompt typed while the agent was working reaches follow as it reaches said.
+    // A message recorded as an event reaches follow as it reaches said.
     assert!(
-        human.contains("also check the docs") && human.contains("\"via\":\"queued\""),
-        "follow --sender human misses the queued prompt: {human}"
+        human.contains("also check the docs") && human.contains("\"via\":\"typed\""),
+        "follow --sender human misses the event message: {human}"
     );
-    for text in ["task-notification", "being continued", "ctx-only", "on it"] {
+    for text in [
+        "subagent_notification",
+        "compaction marker",
+        "ctx-only",
+        "on it",
+    ] {
         assert!(
             !human.contains(text),
             "follow --sender human includes {text:?}: {human}"
         );
     }
-    let replies = follow(&claude, "assistant");
+    let replies = follow(&main, "assistant");
     assert!(
         replies.contains("on it")
             && replies.contains("kept the colors")
@@ -412,7 +410,7 @@ fn follow_finds_a_session_registered_as_a_file_or_in_a_directory() {
     std::fs::write(
         &single,
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"registered as one file"},"sessionId":"s-file","uuid":"u1","timestamp":"2026-09-02T00:00:00Z"}"#,
+            r#"{"timestamp":"2026-09-02T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"registered as one file"}]}}"#,
             "\n"
         ),
     )
@@ -443,7 +441,7 @@ fn follow_finds_a_session_registered_as_a_file_or_in_a_directory() {
     assert!(
         by_file.contains("\"disposition\":\"received\"")
             && by_file.contains("registered as one file")
-            && by_file.contains("\"source_id\":\"claude-"),
+            && by_file.contains("\"source_id\":\"codex-"),
         "a session in the corpus is its transcript there: {by_file}"
     );
     let by_directory = follow("s-main");
@@ -454,12 +452,11 @@ fn follow_finds_a_session_registered_as_a_file_or_in_a_directory() {
     // A session the corpus has not read yet is found by its file name.
     std::fs::write(
         logs.root
-            .join(".claude/projects/C--work-game")
+            .join(".codex/sessions")
             .join("s-new.jsonl"),
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"written after the sync"},"sessionId":"s-new","uuid":"u9","timestamp":"2026-09-03T00:00:00Z"}"#,
-            "
-"
+            r#"{"timestamp":"2026-09-03T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"written after the sync"}]}}"#,
+            "\n"
         ),
     )
     .expect("write a new transcript");
@@ -474,30 +471,28 @@ fn follow_finds_a_session_registered_as_a_file_or_in_a_directory() {
 fn resume_reads_the_whole_session_however_it_is_named() {
     let root = std::env::temp_dir().join(format!("ebira-sender-segments-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let project = root.join(".claude").join("projects").join("C--work");
+    let project = root.join(".codex").join("sessions");
     std::fs::create_dir_all(&project).expect("create project directory");
     let transcript = project.join("s-seg.jsonl");
     let corpus = root.join("corpus");
     let corpus = corpus.to_str().expect("utf-8 path");
     let turns = [
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"first request"},"sessionId":"s-seg","timestamp":"2026-09-01T00:00:00Z"}"#,
+            r#"{"timestamp":"2026-09-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first request"}]}}"#,
             "\n",
-            r#"{"type":"system","subtype":"compact_boundary","sessionId":"s-seg","timestamp":"2026-09-01T00:00:01Z"}"#,
-            "\n",
-            r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"},"sessionId":"s-seg","timestamp":"2026-09-01T00:00:02Z"}"#,
+            r#"{"timestamp":"2026-09-01T00:00:01Z","type":"compacted","payload":{"message":"compaction marker: first request received"}}"#,
             "\n",
         ),
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"second request"},"sessionId":"s-seg","timestamp":"2026-09-01T00:01:00Z"}"#,
+            r#"{"timestamp":"2026-09-01T00:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second request"}]}}"#,
             "\n",
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"second answer"}]},"sessionId":"s-seg","timestamp":"2026-09-01T00:01:01Z"}"#,
+            r#"{"timestamp":"2026-09-01T00:01:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second answer"}]}}"#,
             "\n",
         ),
         concat!(
-            r#"{"type":"user","message":{"role":"user","content":"third request"},"sessionId":"s-seg","timestamp":"2026-09-01T00:02:00Z"}"#,
+            r#"{"timestamp":"2026-09-01T00:02:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"third request"}]}}"#,
             "\n",
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"third answer"}]},"sessionId":"s-seg","timestamp":"2026-09-01T00:02:01Z"}"#,
+            r#"{"timestamp":"2026-09-01T00:02:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"third answer"}]}}"#,
             "\n",
         ),
     ];
@@ -653,9 +648,9 @@ fn said_resume_and_follow_mean_the_same_by_the_persons_messages() {
 #[test]
 fn every_command_reports_what_the_corpus_has_not_read_the_same_way() {
     let logs = Logs::new("freshness");
-    let transcript = logs.path(".claude/projects/C--work-game/s-main.jsonl");
+    let transcript = logs.path(".codex/sessions/rollout-s-main.jsonl");
     let appended = concat!(
-        r#"{"type":"user","message":{"role":"user","content":"one more thing"},"sessionId":"s-main","timestamp":"2026-09-01T00:00:09Z","cwd":"C:/work/game"}"#,
+        r#"{"timestamp":"2026-09-01T00:00:09Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"one more thing"}]}}"#,
         "\n"
     );
     let mut contents = std::fs::read_to_string(&transcript).expect("read transcript");
@@ -695,8 +690,8 @@ fn every_command_reports_what_the_corpus_has_not_read_the_same_way() {
         );
     }
     assert!(
-        search.contains("\"corpus_sources\":2"),
-        "the session's coverage is its own sources, the main transcript and its subagent: {search}"
+        search.contains("\"corpus_sources\":3"),
+        "coverage includes the main transcript, its copy, and its subagent: {search}"
     );
     assert!(
         resumed.contains("\"source_freshness\":\"behind\"")
@@ -725,7 +720,7 @@ fn search_matches_what_was_written_not_how_the_corpus_stores_it() {
         "--corpus",
         &corpus,
         "--query",
-        "message/content",
+        "payload/content",
         "--sender",
         "human",
     ]);
@@ -735,7 +730,7 @@ fn search_matches_what_was_written_not_how_the_corpus_stores_it() {
     );
     let words = run(&["search", "--corpus", &corpus, "--query", "old colors"]);
     assert!(
-        words.contains("\"field\":\"/message/content")
+        words.contains("\"field\":\"/payload/content")
             && words.contains("\"snippet\":\"keep the old colors\""),
         "a hit names its field and quotes that value alone: {words}"
     );
@@ -811,7 +806,7 @@ fn replace_with(path: &std::path::Path, contents: &str) {
 #[test]
 fn resume_does_not_quote_a_replaced_log() {
     let logs = Logs::new("replaced");
-    let transcript = logs.path(".claude/projects/C--work-game/s-main.jsonl");
+    let transcript = logs.path(".codex/sessions/rollout-s-main.jsonl");
     let brief = || {
         run(&[
             "resume",

@@ -12,7 +12,6 @@ fn run(args: &[&str]) -> String {
         .args(args)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("EBIRA_CORPUS")
         .env_remove("EBIRA_TZ_OFFSET")
@@ -31,7 +30,7 @@ fn run(args: &[&str]) -> String {
 fn the_readme_demonstration_holds() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("examples")
-        .join("claude-session.jsonl");
+        .join("codex-session.jsonl");
     let root = std::env::temp_dir().join(format!("ebira-example-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let corpus = root.join("demo-corpus");
@@ -51,18 +50,18 @@ fn the_readme_demonstration_holds() {
     );
     let expected = [
         (
-            "[2026-09-01 09:32] claude typed session=9f1c2a7e-4b1d-4c55-8a3e-2f6b1d0c7a91 source-id=",
-            "byte=1854+214",
+            "[2026-09-01 09:32] codex typed session=9f1c2a7e-4b1d-4c55-8a3e-2f6b1d0c7a91 source-id=",
+            "byte=1522+185",
             "Now make the retry limit configurable.",
         ),
         (
-            "[2026-09-01 09:00] claude queued session=9f1c2a7e-4b1d-4c55-8a3e-2f6b1d0c7a91 source-id=",
-            "byte=872+201",
+            "[2026-09-01 09:00] codex typed session=9f1c2a7e-4b1d-4c55-8a3e-2f6b1d0c7a91 source-id=",
+            "byte=934+177",
             "Log each retry with its delay.",
         ),
         (
-            "[2026-09-01 09:00] claude typed session=9f1c2a7e-4b1d-4c55-8a3e-2f6b1d0c7a91 source-id=",
-            "byte=0+279",
+            "[2026-09-01 09:00] codex typed session=9f1c2a7e-4b1d-4c55-8a3e-2f6b1d0c7a91 source-id=",
+            "byte=153+250",
             "Add retries to the upload client. Keep the total wait under 30 seconds, and never retry a 4xx response.",
         ),
     ];
@@ -88,7 +87,7 @@ fn the_readme_demonstration_holds() {
     }
     for text in [
         "Summary:",
-        "task-notification",
+        "subagent_notification",
         "Background tests passed",
         "edited src/upload.rs",
     ] {
@@ -99,7 +98,8 @@ fn the_readme_demonstration_holds() {
         "search", "--corpus", corpus, "--query", "4xx", "--sender", "human",
     ]);
     assert!(
-        found.contains("\"byte_start\":0,\"byte_len\":279") && found.contains("\"via\":\"typed\""),
+        found.contains("\"byte_start\":153,\"byte_len\":250")
+            && found.contains("\"via\":\"typed\""),
         "{found}"
     );
     let source_id = found
@@ -114,9 +114,9 @@ fn the_readme_demonstration_holds() {
         "--source-id",
         source_id,
         "--byte-start",
-        "0",
+        "153",
         "--byte-len",
-        "279",
+        "250",
     ]);
     assert!(
         original.contains("\"disposition\":\"ready\"")

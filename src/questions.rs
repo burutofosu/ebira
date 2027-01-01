@@ -3,34 +3,12 @@
 
 use crate::core::{EventKind, Projection, RecordMeta, Sender, SourceOrigin};
 use crate::format::{decode_token, encode_token, push_field};
-use crate::json;
 use crate::jsonl::{parse_record, Field, ScalarKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Claude,
-    Codex,
-}
-
-impl Kind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Pending {
-    kind: Kind,
-    keys: Vec<String>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct QuestionTracker {
-    pending: BTreeMap<String, Pending>,
+    pending: BTreeMap<String, Vec<String>>,
 }
 
 impl QuestionTracker {
@@ -38,9 +16,9 @@ impl QuestionTracker {
     pub fn encode(&self) -> String {
         self.pending
             .iter()
-            .map(|(id, pending)| {
-                let mut fields = vec![pending.kind.name().to_string(), encode_token(id)];
-                fields.extend(pending.keys.iter().map(|key| encode_token(key)));
+            .map(|(id, keys)| {
+                let mut fields = vec!["codex".to_string(), encode_token(id)];
+                fields.extend(keys.iter().map(|key| encode_token(key)));
                 fields.join("\t")
             })
             .collect::<Vec<_>>()
@@ -57,11 +35,9 @@ impl QuestionTracker {
             if fields.len() < 3 {
                 return Err("question checkpoint has fewer than three fields".into());
             }
-            let kind = match fields[0] {
-                "claude" => Kind::Claude,
-                "codex" => Kind::Codex,
-                _ => return Err("question checkpoint has an unknown tool kind".into()),
-            };
+            if fields[0] != "codex" {
+                return Err("question checkpoint has an unknown tool kind".into());
+            }
             let id = decode_token(fields[1])?;
             let keys = fields[2..]
                 .iter()
@@ -74,7 +50,7 @@ impl QuestionTracker {
             {
                 return Err("question checkpoint has empty or duplicate identifiers".into());
             }
-            state.pending.insert(id, Pending { kind, keys });
+            state.pending.insert(id, keys);
         }
         Ok(state)
     }
@@ -85,139 +61,53 @@ impl QuestionTracker {
         fields: &[Field],
         meta: &mut RecordMeta,
     ) -> Option<Projection> {
-        let kind = match origin {
-            SourceOrigin::ClaudeMain | SourceOrigin::ClaudeSubagent => Kind::Claude,
-            SourceOrigin::CodexThread | SourceOrigin::CodexChild | SourceOrigin::CodexExec => {
-                Kind::Codex
-            }
-            SourceOrigin::Generic => return None,
-        };
-        let mut body = String::new();
-        let mut answered_calls = Vec::new();
-        match kind {
-            Kind::Claude => {
-                let blocks = indices(fields, "/message/content");
-                if text(fields, "/type") == Some("assistant") {
-                    for index in &blocks {
-                        let base = format!("/message/content/{index}");
-                        if text(fields, &format!("{base}/type")) != Some("tool_use") {
-                            continue;
-                        }
-                        if let Some(id) = text(fields, &format!("{base}/id")) {
-                            self.pending.remove(id);
-                            if text(fields, &format!("{base}/name")) == Some("AskUserQuestion") {
-                                self.remember(
-                                    id,
-                                    kind,
-                                    keys(fields, &format!("{base}/input/questions"), "question"),
-                                );
+        if origin == SourceOrigin::Generic || text(fields, "/type") != Some("response_item") {
+            return None;
+        }
+        let id = text(fields, "/payload/call_id")?;
+        let body = match text(fields, "/payload/type") {
+            Some("function_call" | "custom_tool_call") => {
+                self.pending.remove(id);
+                if matches!(
+                    text(fields, "/payload/name"),
+                    Some("request_user_input" | "functions.request_user_input")
+                ) {
+                    if let Some(arguments) = text(fields, "/payload/arguments")
+                        .or_else(|| text(fields, "/payload/input"))
+                    {
+                        if let Ok(arguments) = parse_record(arguments.as_bytes(), 0) {
+                            let keys = keys(&arguments, "/questions", "id");
+                            if !id.is_empty() && !keys.is_empty() {
+                                self.pending.insert(id.to_string(), keys);
                             }
                         }
-                    }
-                } else if text(fields, "/type") == Some("user") {
-                    let results = blocks
-                        .into_iter()
-                        .filter(|index| {
-                            text(fields, &format!("/message/content/{index}/type"))
-                                == Some("tool_result")
-                        })
-                        .collect::<Vec<_>>();
-                    for index in &results {
-                        let base = format!("/message/content/{index}");
-                        let Some(id) = text(fields, &format!("{base}/tool_use_id")) else {
-                            continue;
-                        };
-                        let Some(pending) = self.take(id, kind) else {
-                            continue;
-                        };
-                        if flag(fields, &format!("{base}/is_error")) || flag(fields, "/isMeta") {
-                            continue;
-                        }
-                        let mut answers = if results.len() == 1 {
-                            answer_values(fields, "/toolUseResult/answers", &pending.keys, false)
-                        } else {
-                            Vec::new()
-                        };
-                        if answers.is_empty() {
-                            // SDK-style results can carry the structured response as JSON text.
-                            for encoded in [
-                                (results.len() == 1)
-                                    .then(|| text(fields, "/toolUseResult"))
-                                    .flatten(),
-                                text(fields, &format!("{base}/content")),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            {
-                                if let Ok(response) = parse_record(encoded.as_bytes(), 0) {
-                                    answers =
-                                        answer_values(&response, "/answers", &pending.keys, false);
-                                    if !answers.is_empty() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        append_answers(&mut body, &mut answered_calls, id, answers);
                     }
                 }
+                return None;
             }
-            Kind::Codex => {
-                if text(fields, "/type") != Some("response_item") {
+            Some("function_call_output" | "custom_tool_call_output") => {
+                if !self.pending.contains_key(id) {
                     return None;
                 }
-                let id = text(fields, "/payload/call_id")?;
-                match text(fields, "/payload/type") {
-                    Some("function_call" | "custom_tool_call") => {
-                        self.pending.remove(id);
-                        if matches!(
-                            text(fields, "/payload/name"),
-                            Some("request_user_input" | "functions.request_user_input")
-                        ) {
-                            if let Some(arguments) = text(fields, "/payload/arguments")
-                                .or_else(|| text(fields, "/payload/input"))
-                            {
-                                if let Ok(arguments) = parse_record(arguments.as_bytes(), 0) {
-                                    self.remember(id, kind, keys(&arguments, "/questions", "id"));
-                                }
-                            }
-                        }
-                    }
-                    Some("function_call_output" | "custom_tool_call_output") => {
-                        if !self
-                            .pending
-                            .get(id)
-                            .is_some_and(|pending| pending.kind == kind)
-                        {
-                            return None;
-                        }
-                        let response = text(fields, "/payload/output")
-                            .and_then(|value| parse_record(value.as_bytes(), 0).ok());
-                        // An acknowledgement is not an answer; leave a pending request intact.
-                        if !flag(fields, "/payload/is_error")
-                            && response.as_ref().is_some_and(|data| {
-                                flag(data, "/accepted")
-                                    && !data.iter().any(|field| field.path.starts_with("/answers/"))
-                            })
-                        {
-                            return None;
-                        }
-                        let pending = self.take(id, kind)?;
-                        if !flag(fields, "/payload/is_error") {
-                            if let Some(response) = response {
-                                append_answers(
-                                    &mut body,
-                                    &mut answered_calls,
-                                    id,
-                                    answer_values(&response, "/answers", &pending.keys, true),
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
+                let response = text(fields, "/payload/output")
+                    .and_then(|value| parse_record(value.as_bytes(), 0).ok());
+                // An acknowledgement is not an answer; leave a pending request intact.
+                if !flag(fields, "/payload/is_error")
+                    && response.as_ref().is_some_and(|data| {
+                        flag(data, "/accepted")
+                            && !data.iter().any(|field| field.path.starts_with("/answers/"))
+                    })
+                {
+                    return None;
                 }
+                let keys = self.pending.remove(id)?;
+                if flag(fields, "/payload/is_error") {
+                    return None;
+                }
+                answer_body(&response?, &keys)
             }
-        }
+            _ => return None,
+        };
         if body.is_empty() {
             return None;
         }
@@ -225,25 +115,8 @@ impl QuestionTracker {
         meta.via = "question_reply".to_string();
         meta.event_kind = EventKind::User;
         meta.role = Some("user".to_string());
-        meta.call_id = Some(if answered_calls.len() == 1 {
-            answered_calls.remove(0)
-        } else {
-            json::strings(answered_calls.iter().map(String::as_str))
-        });
+        meta.call_id = Some(id.to_string());
         Some(Projection { body, cut: false })
-    }
-
-    fn remember(&mut self, id: &str, kind: Kind, keys: Vec<String>) {
-        if !id.is_empty() && !keys.is_empty() {
-            self.pending.insert(id.to_string(), Pending { kind, keys });
-        }
-    }
-
-    fn take(&mut self, id: &str, kind: Kind) -> Option<Pending> {
-        if self.pending.get(id)?.kind != kind {
-            return None;
-        }
-        self.pending.remove(id)
     }
 }
 
@@ -292,55 +165,31 @@ fn pointer(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
 }
 
-fn answer_values(fields: &[Field], root: &str, keys: &[String], nested: bool) -> Vec<Vec<String>> {
-    keys.iter()
-        .filter_map(|key| {
-            let root = format!(
-                "{root}/{}{}",
-                pointer(key),
-                if nested { "/answers" } else { "" }
-            );
-            let values = if !nested && text(fields, &root).is_some() {
-                vec![text(fields, &root).unwrap().to_string()]
-            } else {
-                indices(fields, &root)
-                    .into_iter()
-                    .filter_map(|index| {
-                        text(fields, &format!("{root}/{index}")).map(str::to_string)
-                    })
-                    .collect()
-            };
-            let values = values
+fn answer_body(fields: &[Field], keys: &[String]) -> String {
+    let mut body = String::new();
+    let answers = keys
+        .iter()
+        .map(|key| {
+            let root = format!("/answers/{}/answers", pointer(key));
+            indices(fields, &root)
                 .into_iter()
+                .filter_map(|index| text(fields, &format!("{root}/{index}")))
                 .filter(|value| !value.trim().is_empty())
-                .collect::<Vec<_>>();
-            (!values.is_empty()).then_some(values)
+                .collect::<Vec<_>>()
         })
-        .collect()
-}
-
-fn append_answers(
-    body: &mut String,
-    calls: &mut Vec<String>,
-    call_id: &str,
-    answers: Vec<Vec<String>>,
-) {
-    if answers.is_empty() {
-        return;
-    }
-    let call_index = calls.len();
-    calls.push(call_id.to_string());
+        .filter(|values| !values.is_empty());
     // Synthetic numeric paths keep question wording out of the person's searchable text,
     // and cannot contain tabs or newlines from question identifiers.
     for (question_index, values) in answers.into_iter().enumerate() {
         for (index, value) in values.into_iter().enumerate() {
             push_field(
-                body,
-                &format!("/answers/{call_index}/{question_index}/{index}"),
-                &value,
+                &mut body,
+                &format!("/answers/0/{question_index}/{index}"),
+                value,
             );
         }
     }
+    body
 }
 
 #[cfg(test)]
@@ -410,39 +259,6 @@ mod tests {
         let error = ACK.replace("\"output\":", "\"is_error\":true,\"output\":");
         assert!(read(&mut tracker, SourceOrigin::CodexThread, &error).is_none());
         assert!(read(&mut tracker, SourceOrigin::CodexThread, ANSWER).is_none());
-    }
-
-    #[test]
-    fn claude_batches_use_each_results_own_answers_without_promoting_other_tool_output() {
-        let mut tracker = QuestionTracker::default();
-        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ask-1","name":"AskUserQuestion","input":{"questions":[{"question":"Which?"}]}},{"type":"tool_use","id":"ask-2","name":"AskUserQuestion","input":{"questions":[{"question":"Which?"}]}}]}}"#;
-        read(&mut tracker, SourceOrigin::ClaudeMain, call);
-        let response = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ask-1","content":"{\"answers\":{\"Which?\":[\"A\",\"B\"]}}"},{"type":"tool_result","tool_use_id":"ask-2","content":"Cancelled"},{"type":"tool_result","tool_use_id":"unrelated","content":"{\"answers\":{\"Which?\":\"NOT_HUMAN\"}}"}]},"toolUseResult":"{\"answers\":{\"Which?\":\"AMBIGUOUS_TOP_LEVEL\"}}"}"#;
-        let (text, meta) = read(&mut tracker, SourceOrigin::ClaudeMain, response).unwrap();
-        assert_eq!(text, "A\nB");
-        assert_eq!(meta.call_id.as_deref(), Some("ask-1"));
-        assert!(tracker.encode().is_empty());
-    }
-
-    #[test]
-    fn claude_accepts_structured_json_strings_but_not_renderer_text_or_meta_records() {
-        const CALL: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ask","name":"AskUserQuestion","input":{"questions":[{"question":"Which?"}]}}]}}"#;
-        const ANSWER: &str = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ask","content":"AUTOMATIC_RENDERER"}]},"toolUseResult":"{\"answers\":{\"Which?\":\"日本語\"}}"}"#;
-        let mut tracker = QuestionTracker::default();
-        read(&mut tracker, SourceOrigin::ClaudeMain, CALL);
-        assert_eq!(
-            read(&mut tracker, SourceOrigin::ClaudeMain, ANSWER)
-                .unwrap()
-                .0,
-            "日本語"
-        );
-
-        read(&mut tracker, SourceOrigin::ClaudeMain, CALL);
-        let meta = ANSWER.replace("\"type\":\"user\"", "\"type\":\"user\",\"isMeta\":true");
-        assert!(read(&mut tracker, SourceOrigin::ClaudeMain, &meta).is_none());
-        read(&mut tracker, SourceOrigin::ClaudeMain, CALL);
-        let renderer = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ask","content":"User answered Which?=Yes"}]}}"#;
-        assert!(read(&mut tracker, SourceOrigin::ClaudeMain, renderer).is_none());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::questions::QuestionTracker;
 use crate::{json, output};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -28,6 +28,7 @@ const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 pub struct LineRead {
     /// The length of the whole line, its newline included.
     pub total_len: u64,
+    pub raw_hash: u64,
     /// The line ends with a newline; the last line of a log being written may not yet.
     pub complete: bool,
     /// The line is longer than a record can be; only its first `MAX_RECORD_BYTES` were kept.
@@ -93,7 +94,7 @@ struct SourceCollection {
 #[derive(Clone, Debug, Default)]
 pub struct SourceEntry {
     pub source_id: String,
-    /// `claude`, `codex`, or `other`: the agent whose log this is.
+    /// The source classification, `codex` or `other`.
     pub app: String,
     pub path: String,
     pub fallback_session: String,
@@ -116,6 +117,10 @@ pub struct SourceEntry {
     pub last_cwd: String,
     /// Native question calls that can receive an answer after the current checkpoint.
     pub pending_questions: QuestionTracker,
+    /// FNV-1a of the committed bytes, excluding any unfinished tail.
+    pub prefix_hash: u64,
+    /// Total length of the committed segments, independent of raw log size.
+    pub projection_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -188,10 +193,7 @@ pub fn build_with_preview(
     requested_preview: Option<usize>,
     force_paths: &[String],
 ) -> io::Result<BuildReport> {
-    if !incremental {
-        remove_legacy_segments(corpus)?;
-    }
-    let mut registered_inputs = if incremental {
+    let mut registered_inputs = if incremental && corpus.join("sources.tsv").is_file() {
         load_source_inputs(corpus)?
     } else {
         Vec::new()
@@ -216,7 +218,7 @@ pub fn build_with_preview(
         load_source_catalog(corpus).ok()
     };
     let known = rebuilt.as_ref().unwrap_or(&previous);
-    let previous_paths = previous
+    let previous_paths = known
         .values()
         .map(|entry| (entry.path.as_str(), entry))
         .collect::<BTreeMap<_, _>>();
@@ -241,14 +243,13 @@ pub fn build_with_preview(
         sources,
         &registered_inputs,
     );
-    if !collection.paths.is_empty() || (incremental && corpus.is_dir()) {
-        private_fs::create_dir_all(corpus)?;
-        write_source_availability(corpus, &availability)?;
-    }
     let unreadable_source_paths = availability_entries_for_inputs(&availability, sources)
         .filter(|entry| source_path_is_unavailable(entry))
         .count();
     if collection.paths.is_empty() {
+        if incremental && !previous.is_empty() && force_paths.is_empty() {
+            write_source_availability(corpus, &availability)?;
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "no JSONL source files found",
@@ -257,32 +258,46 @@ pub fn build_with_preview(
 
     let previous_timeline = if incremental {
         load_timeline_catalog(corpus)?
+    } else if !known.is_empty() {
+        // A rebuild may be repairing the timeline itself. A readable copy still
+        // identifies its own files, even if a segment was truncated to zero.
+        load_timeline_catalog(corpus).unwrap_or_default()
     } else {
         BTreeMap::new()
     };
 
     let segment_dir = segment_dir(corpus);
-    private_fs::create_dir_all(corpus)?;
-    private_fs::create_dir_all(&segment_dir)?;
-    write_source_inputs_partial(corpus, &registered_inputs)?;
-    let mut existing_files = corpus_file_map(&segment_dir)?;
-    for files in existing_files.values_mut() {
-        discard_partial_corpus_files(files)?;
-    }
-    link_moved_logs(
-        &mut snapshot,
-        known,
-        &existing_files,
-        incremental && requested_preview.is_none(),
-    );
+    link_moved_logs(&mut snapshot, known, requested_preview.is_none());
     let forced_ids = forced_source_ids(force_paths, &snapshot)?;
     // The date offset is fixed when the corpus is built: an incremental sync keeps the one in
     // the catalog, so every segment of one corpus puts records on the same dates.
-    let offset_minutes = if incremental && !previous.is_empty() {
-        corpus_offset_minutes(corpus)?
-    } else {
-        crate::time::configured_offset_minutes()?
-    };
+    let offset_minutes =
+        if !known.is_empty() && (incremental || std::env::var_os("EBIRA_TZ_OFFSET").is_none()) {
+            corpus_offset_minutes(corpus)?
+        } else {
+            crate::time::configured_offset_minutes()?
+        };
+    // Validate the requested scope before changing files or recovering segments.
+    private_fs::create_dir_all(&segment_dir)?;
+    let mut existing_files = corpus_file_map(&segment_dir)?;
+    let recorded_files = previous_timeline
+        .values()
+        .flatten()
+        .map(|run| (run.source_id.as_str(), run.corpus_file.as_str()))
+        .collect::<BTreeSet<_>>();
+    let snapshot_ids = snapshot
+        .iter()
+        .map(|e| e.source_id.as_str())
+        .collect::<BTreeSet<_>>();
+    existing_files.retain(|id, _| known.contains_key(id) || snapshot_ids.contains(id.as_str()));
+    for (id, files) in &existing_files {
+        validate_segments(files, id, known.get(id), &recorded_files)?;
+    }
+    for files in existing_files.values_mut() {
+        discard_partial_corpus_files(files)?;
+    }
+    write_source_availability(corpus, &availability)?;
+    write_source_inputs_partial(corpus, &registered_inputs)?;
     let catalog_path = corpus.join("sources.tsv");
     let catalog_partial_path = corpus.join("sources.tsv.partial");
     let mut timeline_by_source = if incremental {
@@ -293,10 +308,6 @@ pub fn build_with_preview(
     let mut catalog =
         BufWriter::with_capacity(IO_BUFFER_SIZE, private_fs::create(&catalog_partial_path)?);
     writeln!(catalog, "{}", source_catalog_header(offset_minutes))?;
-    let snapshot_ids = snapshot
-        .iter()
-        .map(|entry| entry.source_id.as_str())
-        .collect::<BTreeSet<_>>();
     // A source that could not be listed or read this time keeps its projection: it is reported
     // as unreadable, not taken for removed. A source that is gone is dropped.
     let unreadable = availability
@@ -367,14 +378,13 @@ pub fn build_with_preview(
                         && !active_files.is_empty()
                 })
                 .is_some();
-        // A log that grew is read on from where the corpus stopped, unless the records it read
-        // at either end are no longer there: then the log was rewritten in place, and is read
-        // again whole.
+        // Verify the entire indexed prefix before appending. Equal timestamps and byte
+        // counts do not rule out edits in the middle of the log.
         let appendable = match old.filter(|_| !reusable && append_candidate) {
             Some(old) => {
                 source_projection_complete(old, &active_files)?
                     && committed_end_is_record_boundary(&entry.path, old.committed_byte_end)?
-                    && same_records(old, Some(&active_files), Path::new(&entry.path))
+                    && same_records(old, Path::new(&entry.path))
             }
             None => false,
         };
@@ -526,18 +536,28 @@ pub fn build_with_preview(
     }
     normalized_catalog.flush()?;
     drop(normalized_catalog);
-    replace_file(&normalized_catalog_path, &catalog_path)?;
-    if catalog_partial_path.exists() {
-        fs::remove_file(&catalog_partial_path)?;
-    }
     report.disposition = if final_entries.values().all(source_is_complete) {
         "complete"
     } else {
         "incomplete"
     };
+    // Publish the catalog last so readers never use pending registrations.
     write_timeline_catalog(corpus, &final_entries, &timeline_by_source)?;
-    write_source_inputs(corpus, &registered_inputs)?;
-    remove_corpus_files_not_in_catalog(&segment_dir, &final_entries)?;
+    replace_file(
+        &corpus.join("source-inputs.tsv.partial"),
+        &corpus.join(SOURCE_INPUTS_FILE),
+    )?;
+    replace_file(&normalized_catalog_path, &catalog_path)?;
+    if catalog_partial_path.exists() {
+        fs::remove_file(&catalog_partial_path)?;
+    }
+    for (id, files) in &existing_files {
+        if known.contains_key(id) && !final_entries.contains_key(id) {
+            for path in files {
+                fs::remove_file(path)?;
+            }
+        }
+    }
     Ok(report)
 }
 
@@ -601,10 +621,13 @@ pub fn status(path: &Path) -> io::Result<()> {
         .filter(|entry| source_path_is_unavailable(entry))
         .count();
     let active_ids = sources.keys().collect::<Vec<_>>();
-    let complete_sources = sources
-        .values()
-        .filter(|entry| source_is_complete(entry))
-        .count();
+    let segments = corpus_file_map(&segment_dir)?;
+    let mut complete_sources = 0;
+    for source in sources.values().filter(|source| source_is_complete(source)) {
+        if let Some(files) = segments.get(&source.source_id) {
+            complete_sources += usize::from(source_projection_complete(source, files)?);
+        }
+    }
     let incomplete_sources = sources.len().saturating_sub(complete_sources);
     let timeline = load_timeline_catalog(&corpus)?;
     let timeline_runs = timeline.values().map(Vec::len).sum::<usize>();
@@ -826,6 +849,19 @@ pub fn freshness(entry: &SourceEntry) -> Freshness {
 /// Opens a source's log for reading its records, with its freshness. A log that was replaced
 /// or rewritten is not returned: the bytes at the corpus's references are another record now.
 pub fn open_log(entry: &SourceEntry) -> (Option<LogFile>, Freshness) {
+    let (mut file, state) = open_context_log(entry);
+    if let (Some(log), Freshness::Behind(_)) = (&mut file, state) {
+        // A record's sender or session can depend on any earlier line.
+        if hash_prefix(log, entry.committed_byte_end).ok() != Some(entry.prefix_hash) {
+            return (None, Freshness::Rewritten(state.observed_size(entry)));
+        }
+    }
+    (file, state)
+}
+
+/// Context can still show an unchanged prefix when only later records changed.
+/// Its caller checks the fingerprint through the requested range.
+pub fn open_context_log(entry: &SourceEntry) -> (Option<LogFile>, Freshness) {
     let Ok(log) = LogFile::open(Path::new(&entry.path)) else {
         return (None, Freshness::Unreachable);
     };
@@ -929,6 +965,18 @@ pub fn source_is_complete(entry: &SourceEntry) -> bool {
 }
 
 pub fn require_corpus(path: &Path) -> io::Result<()> {
+    if corpus_rules_version(path)? != RULES_VERSION
+        || path.join("sources.tsv.partial").try_exists()?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the corpus needs an upgrade or has an unfinished sync. Run `ebira sync` before reading records",
+        ));
+    }
+    Ok(())
+}
+
+fn corpus_rules_version(path: &Path) -> io::Result<u64> {
     let corpus = path.to_path_buf();
     if !corpus.is_dir() {
         return Err(no_corpus_here(&corpus));
@@ -956,7 +1004,7 @@ pub fn require_corpus(path: &Path) -> io::Result<()> {
         )
     })?;
     parse_catalog_header(&header, &catalog_path)?;
-    Ok(())
+    Ok(catalog_rules_version(&header))
 }
 
 /// The corpus is generated from the logs, so a damaged or outdated one is rebuilt, not repaired.
@@ -1014,23 +1062,13 @@ pub fn lock_shared(path: &Path) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-/// The directories Claude Code and Codex write their transcripts to, where they exist:
-/// `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), and `$CODEX_HOME/sessions`
-/// and `$CODEX_HOME/archived_sessions` (default `~/.codex`).
+/// Existing Codex transcript directories under CODEX_HOME (default ~/.codex).
 pub fn default_sources() -> Vec<String> {
-    let home = home_dir();
-    let claude =
-        env_dir("CLAUDE_CONFIG_DIR").or_else(|| home.as_ref().map(|home| home.join(".claude")));
-    let codex = env_dir("CODEX_HOME").or_else(|| home.as_ref().map(|home| home.join(".codex")));
-    let mut candidates = Vec::new();
-    if let Some(claude) = claude {
-        candidates.push(claude.join("projects"));
-    }
-    if let Some(codex) = codex {
-        candidates.push(codex.join("sessions"));
-        candidates.push(codex.join("archived_sessions"));
-    }
-    candidates
+    let Some(codex) = env_dir("CODEX_HOME").or_else(|| home_dir().map(|home| home.join(".codex")))
+    else {
+        return Vec::new();
+    };
+    [codex.join("sessions"), codex.join("archived_sessions")]
         .into_iter()
         .filter(|path| path.is_dir())
         .map(|path| path.to_string_lossy().into_owned())
@@ -1061,46 +1099,42 @@ pub fn segment_dir(path: &Path) -> PathBuf {
 
 const SEGMENT_DIR: &str = "segments";
 
-/// Before format 7 the segments lived in `corpus/`. A rebuild removes what is left there; the
-/// segments are generated from the logs and cannot be read by this build.
-fn remove_legacy_segments(corpus: &Path) -> io::Result<()> {
-    let legacy = corpus.join("corpus");
-    let Ok(entries) = fs::read_dir(&legacy) else {
-        return Ok(());
-    };
-    for entry in entries {
-        let path = entry?.path();
-        let name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("");
-        if name.ends_with(".corpus") || name.ends_with(".corpus.partial") {
-            fs::remove_file(&path)?;
-        }
-    }
-    let _ = fs::remove_dir(&legacy);
-    Ok(())
-}
-
 pub fn source_catalog(path: &Path) -> io::Result<BTreeMap<String, SourceEntry>> {
     load_source_catalog(path)
 }
 
 pub fn registered_sources(path: &Path) -> io::Result<Vec<String>> {
-    let corpus = path.to_path_buf();
-    let inputs = load_source_inputs(&corpus)?;
-    if !inputs.is_empty() {
+    let mut inputs = load_source_inputs(path)?;
+    let catalog = load_source_catalog(path)?;
+    if inputs.is_empty() {
+        inputs.extend(
+            catalog
+                .values()
+                .filter(|entry| SUPPORTED_APPS.contains(&entry.app.as_str()))
+                .map(|entry| entry.path.clone()),
+        );
+        inputs.sort();
+        inputs.dedup();
         return Ok(inputs);
     }
-    let catalog = source_catalog(path)?;
-    let mut sources = catalog
-        .values()
-        .map(|entry| entry.path.clone())
-        .collect::<Vec<_>>();
-    sources.sort();
-    sources.dedup();
-    Ok(sources)
+    // Keep mixed and empty roots without reclassifying a retired app's private
+    // directory as a generic input on upgrade.
+    let mut roots = inputs
+        .iter()
+        .map(|p| (PathBuf::from(p), None))
+        .collect::<BTreeMap<_, _>>();
+    for entry in catalog.values() {
+        for parent in Path::new(&entry.path).ancestors() {
+            if let Some(keep) = roots.get_mut(parent) {
+                *keep = Some(*keep == Some(true) || SUPPORTED_APPS.contains(&entry.app.as_str()));
+            }
+        }
+    }
+    inputs.retain(|p| roots[Path::new(p)] != Some(false));
+    Ok(inputs)
 }
+
+pub const SUPPORTED_APPS: [&str; 2] = ["codex", "other"];
 
 pub fn corpus_files(path: &Path) -> io::Result<Vec<PathBuf>> {
     let root = segment_dir(path);
@@ -1149,7 +1183,9 @@ pub fn source_projection_complete(entry: &SourceEntry, files: &[PathBuf]) -> io:
     }
 
     let mut covered_end = 0u64;
+    let mut bytes = 0u64;
     for path in source_files {
+        bytes = bytes.saturating_add(fs::metadata(&path)?.len());
         let Some((start, end)) = observed_corpus_source_range(&path, entry.committed_byte_end)
         else {
             return Ok(false);
@@ -1159,7 +1195,7 @@ pub fn source_projection_complete(entry: &SourceEntry, files: &[PathBuf]) -> io:
         }
         covered_end = end;
     }
-    Ok(covered_end == entry.committed_byte_end)
+    Ok(covered_end == entry.committed_byte_end && bytes == entry.projection_bytes)
 }
 
 fn observed_corpus_source_range(path: &Path, fallback_end: u64) -> Option<(u64, u64)> {
@@ -1241,6 +1277,16 @@ pub fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     line: &mut Vec<u8>,
 ) -> io::Result<Option<LineRead>> {
+    read_line_with_prefix(reader, line, None)
+}
+
+fn read_line_with_prefix<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    prefix: Option<&mut u64>,
+) -> io::Result<Option<LineRead>> {
+    let mut next_prefix = prefix.as_deref().copied();
+    let mut raw_hash = FNV_OFFSET;
     line.clear();
     let mut total_len = 0u64;
     let mut oversized = false;
@@ -1251,6 +1297,7 @@ pub fn read_bounded_line<R: BufRead>(
                 return Ok(None);
             }
             return Ok(Some(LineRead {
+                raw_hash,
                 total_len,
                 complete: false,
                 oversized,
@@ -1270,9 +1317,15 @@ pub fn read_bounded_line<R: BufRead>(
                 oversized = true;
             }
         }
+        raw_hash = extend_hash(raw_hash, &available[..take]);
+        next_prefix = next_prefix.map(|hash| extend_hash(hash, &available[..take]));
         reader.consume(take);
         if newline.is_some() {
+            if let (Some(dest), Some(hash)) = (prefix, next_prefix) {
+                *dest = hash;
+            }
             return Ok(Some(LineRead {
+                raw_hash,
                 total_len,
                 complete: true,
                 oversized,
@@ -1383,7 +1436,7 @@ pub fn log_reader_at(
     path: &Path,
     cursor: u64,
 ) -> io::Result<Option<(LogReader, u64)>> {
-    if !first_line_complete(path) {
+    if !first_line_complete(path)? {
         return Ok(None);
     }
     let known_paths = catalog
@@ -1400,7 +1453,11 @@ pub fn log_reader_at(
         Some(known)
             if known.checkpoint_valid
                 && known.committed_byte_end <= cursor
-                && matches!(freshness(known), Freshness::Current | Freshness::Behind(_)) =>
+                && match freshness(known) {
+                    Freshness::Current => true,
+                    Freshness::Behind(_) => same_records(known, path),
+                    _ => false,
+                } =>
         {
             (
                 LogReader::new(known, checkpoint_of(known), known.pending_questions.clone()),
@@ -1465,7 +1522,9 @@ fn process_source(
     } else {
         entry.size.saturating_sub(start_offset)
     });
-    let segment = private_fs::create(&partial_path)?;
+    let segment = private_fs::write_options()
+        .create_new(true)
+        .open(&partial_path)?;
     let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, segment);
     let mut line = Vec::new();
     let mut committed_byte_end = start_offset;
@@ -1483,10 +1542,12 @@ fn process_source(
             .unwrap_or_default(),
     );
 
+    let mut prefix_hash = old.map_or(FNV_OFFSET, |old| old.prefix_hash);
     let mut tail_len = 0u64;
     let mut undecodable = false;
     loop {
-        let line_read = match read_bounded_line(&mut bounded, &mut line) {
+        let line_read = match read_line_with_prefix(&mut bounded, &mut line, Some(&mut prefix_hash))
+        {
             Ok(Some(line_read)) => line_read,
             Ok(None) => break,
             // A compressed log is projected up to bytes that cannot be decompressed.
@@ -1517,6 +1578,8 @@ fn process_source(
             line: line_number,
             byte_start: record_start,
             byte_len: line_read.total_len,
+            raw_hash: line_read.raw_hash,
+            prefix_hash,
             session: event.meta.session.clone().unwrap_or_default(),
             turn: event.meta.turn.clone().unwrap_or_default(),
             role: event.meta.role.clone().unwrap_or_default(),
@@ -1652,6 +1715,8 @@ fn process_source(
     } else {
         0
     });
+    updated.prefix_hash = prefix_hash;
+    updated.projection_bytes = corpus_bytes;
     Ok(SourceReport {
         entry: updated,
         records,
@@ -1677,12 +1742,13 @@ fn source_catalog_header(offset_minutes: i64) -> String {
 ///
 /// Increase it with every change to what a sync writes for the same logs, together with
 /// `RULES_FINGERPRINT` in the tests of `core.rs`, which fails until both are updated.
-pub const RULES_VERSION: u64 = 8;
+pub const RULES_VERSION: u64 = 10;
 
 /// How a corpus on disk relates to this build of Ebira.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CorpusState {
     Missing,
+    Interrupted,
     Current,
     /// Written in another storage format; this build cannot read it.
     FormatChanged,
@@ -1690,22 +1756,106 @@ pub enum CorpusState {
     RulesChanged,
 }
 
-pub fn corpus_state(path: &Path) -> CorpusState {
-    let catalog_path = path.join("sources.tsv");
-    let Ok(file) = File::open(&catalog_path) else {
-        return CorpusState::Missing;
+/// Recognize only formats whose registration rows we know how to migrate.
+const CURRENT_COLUMNS: usize = 23;
+
+fn catalog_layout(header: &str, path: &Path) -> io::Result<(usize, i64)> {
+    let invalid = || {
+        invalid_catalog_line(
+            path,
+            1,
+            "not a recognized Ebira catalog. Use a new empty --corpus directory",
+        )
     };
-    let Some(Ok(header)) = BufReader::new(file).lines().next() else {
-        return CorpusState::FormatChanged;
-    };
-    if parse_catalog_header(&header, &catalog_path).is_err() {
-        return CorpusState::FormatChanged;
+    let mut parts = header.split('\t');
+    if parts.next() != Some("#ebira-sources") {
+        return Err(invalid());
     }
-    if catalog_rules_version(&header) == RULES_VERSION {
+    let columns = match parts.next() {
+        Some("v=7") => 20,
+        Some("v=8") => 21,
+        Some(version) if version.strip_prefix("v=") == Some(crate::format::FORMAT_VERSION) => {
+            CURRENT_COLUMNS
+        }
+        _ => return Err(invalid()),
+    };
+    let offset = parts
+        .next()
+        .and_then(|v| v.strip_prefix("tz="))
+        .and_then(crate::time::parse_offset)
+        .ok_or_else(invalid)?;
+    if let Some(field) = parts.next() {
+        field
+            .strip_prefix("rules=")
+            .and_then(|r| r.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+    }
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    Ok((columns, offset))
+}
+
+pub fn corpus_state(path: &Path) -> io::Result<CorpusState> {
+    let catalog_path = path.join("sources.tsv");
+    let partial = path.join("sources.tsv.partial");
+    // Never use a symlink as a scratch file or a directory for segment cleanup.
+    for name in [
+        "sources.tsv",
+        "sources.tsv.normalized",
+        "sources.tsv.partial",
+        SOURCE_INPUTS_FILE,
+        "source-inputs.tsv.partial",
+        "timeline.tsv",
+        "timeline.tsv.partial",
+        SOURCE_AVAILABILITY_FILE,
+        "source-availability.tsv.partial",
+        SEGMENT_DIR,
+    ] {
+        let target = path.join(name);
+        if target.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to write through {}", target.display()),
+            ));
+        }
+    }
+    let committed = catalog_path.try_exists()?;
+    if !committed && !partial.try_exists()? {
+        for name in [
+            "sources.tsv.normalized",
+            SOURCE_INPUTS_FILE,
+            "source-inputs.tsv.partial",
+            "timeline.tsv",
+            "timeline.tsv.partial",
+            SOURCE_AVAILABILITY_FILE,
+            "source-availability.tsv.partial",
+        ] {
+            if path.join(name).is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("found {name} without a catalog. Use a new empty --corpus directory"),
+                ));
+            }
+        }
+        return Ok(CorpusState::Missing);
+    }
+    let catalog = if committed { &catalog_path } else { &partial };
+    let header = BufReader::new(File::open(catalog)?)
+        .lines()
+        .next()
+        .transpose()?
+        .unwrap_or_default();
+    let (columns, _) = catalog_layout(&header, catalog)?;
+    Ok(if !committed {
+        CorpusState::Interrupted
+    } else if columns != CURRENT_COLUMNS {
+        CorpusState::FormatChanged
+    } else if catalog_rules_version(&header) == RULES_VERSION {
         CorpusState::Current
     } else {
         CorpusState::RulesChanged
-    }
+    })
 }
 
 /// A catalog written before the rules were versioned declares none and counts as 0.
@@ -1717,60 +1867,28 @@ fn catalog_rules_version(header: &str) -> u64 {
         .unwrap_or(0)
 }
 
-pub fn corpus_rules_version(root: &Path) -> io::Result<u64> {
-    let file = File::open(root.join("sources.tsv"))?;
-    let header = BufReader::new(file).lines().next().transpose()?;
-    Ok(header.as_deref().map(catalog_rules_version).unwrap_or(0))
-}
-
 pub fn corpus_offset_minutes(root: &Path) -> io::Result<i64> {
-    let corpus = root.to_path_buf();
-    for name in ["sources.tsv", "sources.tsv.partial"] {
-        let path = corpus.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        let file = File::open(&path)?;
-        let mut lines = BufReader::new(file).lines();
-        let Some(line) = lines.next().transpose()? else {
-            continue;
-        };
-        return parse_catalog_header(&line, &path);
-    }
-    Ok(0)
+    let path = root.join("sources.tsv");
+    let Some(line) = BufReader::new(File::open(&path)?)
+        .lines()
+        .next()
+        .transpose()?
+    else {
+        return Err(invalid_catalog_line(&path, 1, "empty catalog"));
+    };
+    Ok(catalog_layout(&line, &path)?.1)
 }
 
 fn parse_catalog_header(line: &str, path: &Path) -> io::Result<i64> {
-    let mut parts = line.split('\t');
-    let version = format!(
-        "{}\t{}",
-        parts.next().unwrap_or_default(),
-        parts.next().unwrap_or_default()
-    );
-    if version != source_catalog_version() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}: catalog is not {}; run `ebira sync`, which rebuilds it",
-                path.display(),
-                source_catalog_version(),
-            ),
+    let (columns, offset) = catalog_layout(line, path)?;
+    if columns != CURRENT_COLUMNS {
+        return Err(invalid_catalog_line(
+            path,
+            1,
+            "outdated catalog format. Please run `ebira sync`, which rebuilds it",
         ));
     }
-    let offset = parts
-        .next()
-        .and_then(|part| part.strip_prefix("tz="))
-        .and_then(crate::time::parse_offset);
-    offset.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}: catalog does not declare tz; {}",
-                path.display(),
-                REBUILD_ADVICE
-            ),
-        )
-    })
+    Ok(offset)
 }
 
 fn encode_turn_state(entry: &mut SourceEntry, state: &TurnReducerState) {
@@ -1793,19 +1911,23 @@ fn encode_turn_state(entry: &mut SourceEntry, state: &TurnReducerState) {
         state
             .sessions
             .iter()
-            .map(|item| u8::from(item.has_user).to_string())
+            .map(|item| match item.pending_copy {
+                Some(stamp) => format!(
+                    "1{}{:016x}",
+                    if stamp.event { 'e' } else { 'i' },
+                    stamp.hash
+                ),
+                None => u8::from(item.has_user).to_string(),
+            })
             .collect(),
     );
 }
 
 /// The sources of a session, as every command resolves a `--session`.
 pub struct SessionSources<'a> {
-    /// The sources whose records declare the session. They take in the transcripts of the
-    /// agents it started: Claude Code subagents and Codex child threads record their parent's
-    /// session.
+    /// The sources whose records declare the session, including any child threads that do so.
     pub sources: Vec<&'a SourceEntry>,
-    /// The session's own transcript: the one source outside `subagents/` whose file name
-    /// carries the session id (`<session-id>.jsonl`, `rollout-<time>-<thread-id>.jsonl`).
+    /// The session's own transcript, when a single file name carries its session id.
     pub main: Option<&'a SourceEntry>,
 }
 
@@ -1826,14 +1948,9 @@ pub fn session_sources<'a>(
     SessionSources { sources, main }
 }
 
-/// Whether a transcript is named by the session: its file name carries the session id and it
-/// lies outside `subagents/`.
+/// Whether the transcript file name carries this session id.
 pub fn file_names_session(path: &Path, session: &str) -> bool {
     logfile::stem(path).is_some_and(|stem| stem.contains(session))
-        && !path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .contains("/subagents/")
 }
 
 fn source_declares_session(entry: &SourceEntry, session: &str) -> bool {
@@ -1859,10 +1976,20 @@ fn decode_turn_state(entry: &SourceEntry) -> TurnReducerState {
             .into_iter()
             .enumerate()
             .filter_map(|(index, session)| {
+                let flag = flags.get(index).map(String::as_str).unwrap_or("0");
+                let pending_copy = flag
+                    .strip_prefix("1e")
+                    .or_else(|| flag.strip_prefix("1i"))
+                    .and_then(|hash| u64::from_str_radix(hash, 16).ok())
+                    .map(|hash| crate::core::PromptStamp {
+                        event: flag.starts_with("1e"),
+                        hash,
+                    });
                 Some(SessionTurn {
                     session: decode_token(&session).ok()?,
                     turn: decode_token(turns.get(index)?).ok()?,
-                    has_user: flags.get(index).map(|flag| flag == "1").unwrap_or(false),
+                    has_user: flag == "1" || pending_copy.is_some(),
+                    pending_copy,
                 })
             })
             .collect(),
@@ -1878,14 +2005,14 @@ fn now_ms() -> u64 {
 }
 
 /// The catalog entry for a log, or `None` while it cannot yet be told which agent wrote it: a
-/// log outside `.claude` and `.codex` directories without one complete record. The agent is
+/// log outside `.codex` directories without one complete record. The agent is
 /// part of the source id, so it is decided once, from records that will not change.
 fn source_entry(path: &Path, output_preview: u64) -> io::Result<Option<SourceEntry>> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let canonical_string = canonical.to_string_lossy().into_owned();
     let metadata = fs::metadata(&canonical)?;
     let (volume_serial_number, file_id) = file_identity(&canonical);
-    let Some(app) = source_app(&canonical) else {
+    let Some(app) = source_app(&canonical)? else {
         return Ok(None);
     };
     let fallback_session = logfile::stem(&canonical)
@@ -1949,7 +2076,7 @@ fn source_entry_for_preview(
 fn write_source_entry(writer: &mut BufWriter<File>, entry: &SourceEntry) -> io::Result<()> {
     writeln!(
         writer,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         encode_token(&entry.source_id),
         encode_token(&entry.app),
         encode_token(&entry.path),
@@ -1971,6 +2098,8 @@ fn write_source_entry(writer: &mut BufWriter<File>, entry: &SourceEntry) -> io::
         entry.synced_at_ms,
         encode_token(&entry.last_cwd),
         encode_token(&entry.pending_questions.encode()),
+        entry.prefix_hash,
+        entry.projection_bytes,
     )
 }
 
@@ -2016,13 +2145,13 @@ fn normalize_source_input(input: &str) -> String {
 /// The registry owns managed paths relative to the corpus, including paths in older
 /// absolute-path catalogs. External source paths do not match these import roots.
 fn managed_path_roots(corpus: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-    Ok(crate::imports::inventory(corpus)?
-        .entries
+    Ok(crate::imports::registered(corpus)?
         .into_iter()
         .map(|entry| {
+            let source = corpus.join(&entry.managed_relative);
             (
-                PathBuf::from(entry.import.managed_relative),
-                PathBuf::from(normalize_source_input(&entry.managed_source)),
+                PathBuf::from(entry.managed_relative),
+                PathBuf::from(normalize_source_input(&source.to_string_lossy())),
             )
         })
         .collect())
@@ -2054,33 +2183,18 @@ fn resolve_managed_path(recorded: &str, roots: &[(PathBuf, PathBuf)]) -> String 
 fn load_source_inputs(corpus: &Path) -> io::Result<Vec<String>> {
     let managed_roots = managed_path_roots(corpus)?;
     let mut inputs = Vec::new();
-    for path in [
-        corpus.join(SOURCE_INPUTS_FILE),
-        corpus.join(format!("{}.partial", SOURCE_INPUTS_FILE)),
-    ] {
-        if !path.is_file() {
-            continue;
-        }
-        let file = File::open(path)?;
-        for line in BufReader::with_capacity(IO_BUFFER_SIZE, file).lines() {
-            let line = line?;
-            if let Ok(input) = decode_token(&line) {
-                let input = resolve_managed_path(&input, &managed_roots);
-                if !inputs.contains(&input) {
-                    inputs.push(input);
-                }
+    let path = corpus.join(SOURCE_INPUTS_FILE);
+    if path.is_file() {
+        for line in BufReader::new(File::open(&path)?).lines() {
+            let input = decode_token(&line?)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+            let input = resolve_managed_path(&input, &managed_roots);
+            if !input.is_empty() && !inputs.contains(&input) {
+                inputs.push(input);
             }
         }
     }
     Ok(inputs)
-}
-
-fn write_source_inputs(corpus: &Path, inputs: &[String]) -> io::Result<()> {
-    let partial_path = corpus.join(format!("{}.partial", SOURCE_INPUTS_FILE));
-    let complete_path = corpus.join(SOURCE_INPUTS_FILE);
-    write_source_inputs_partial(corpus, inputs)?;
-    replace_file(&partial_path, &complete_path)?;
-    Ok(())
 }
 
 fn write_source_inputs_partial(corpus: &Path, inputs: &[String]) -> io::Result<()> {
@@ -2692,13 +2806,9 @@ fn parse_timeline_ref(parts: &[&str], start: usize) -> Option<Option<TimelineRef
 }
 
 fn load_source_catalog(corpus: &Path) -> io::Result<BTreeMap<String, SourceEntry>> {
-    let complete_path = corpus.join("sources.tsv");
-    let partial_path = corpus.join("sources.tsv.partial");
-    let mut catalog = load_source_catalog_paths(&[complete_path])?;
-    if let Ok(resumed) = load_source_catalog_paths(std::slice::from_ref(&partial_path)) {
-        catalog.extend(resumed);
-    }
-    Ok(catalog)
+    // A partial checkpoint describes an uncommitted set of inputs. It must
+    // never expand an established corpus or override a committed source.
+    load_source_catalog_paths(&[corpus.join("sources.tsv")])
 }
 
 fn load_source_catalog_paths(paths: &[PathBuf]) -> io::Result<BTreeMap<String, SourceEntry>> {
@@ -2709,7 +2819,7 @@ fn load_source_catalog_paths(paths: &[PathBuf]) -> io::Result<BTreeMap<String, S
         }
         let managed_roots = managed_path_roots(path.parent().unwrap_or(Path::new(".")))?;
         let file = File::open(path)?;
-        let mut header_seen = false;
+        let mut columns = 0;
         for (line_index, line) in BufReader::with_capacity(IO_BUFFER_SIZE, file)
             .lines()
             .enumerate()
@@ -2719,17 +2829,16 @@ fn load_source_catalog_paths(paths: &[PathBuf]) -> io::Result<BTreeMap<String, S
             if line.is_empty() {
                 continue;
             }
-            if !header_seen {
-                header_seen = true;
-                parse_catalog_header(&line, path)?;
+            if columns == 0 {
+                columns = catalog_layout(&line, path)?.0;
                 continue;
             }
             let parts = line.split('\t').collect::<Vec<_>>();
-            if parts.len() != 21 {
+            if parts.len() != columns {
                 return Err(invalid_catalog_line(
                     path,
                     line_number,
-                    "source row does not have the 21 columns this build writes",
+                    "invalid source row for this catalog version. Run `ebira sync --rebuild --source <path>` with intended sources",
                 ));
             }
             let source_id = catalog_token(&parts, 0, None, path, line_number, "source_id")?;
@@ -2776,15 +2885,28 @@ fn load_source_catalog_paths(paths: &[PathBuf]) -> io::Result<BTreeMap<String, S
             let file_id = catalog_u64(&parts, 17, None, path, line_number, "file_id")?;
             let synced_at_ms = catalog_u64(&parts, 18, None, path, line_number, "synced_at_ms")?;
             let last_cwd = catalog_token(&parts, 19, Some(""), path, line_number, "last_cwd")?;
-            let pending_questions = QuestionTracker::decode(&catalog_token(
-                &parts,
-                20,
-                None,
-                path,
-                line_number,
-                "pending_questions",
-            )?)
-            .map_err(|error| invalid_catalog_line(path, line_number, &error))?;
+            if !valid_source_id(&source_id) || source_path.is_empty() || app.is_empty() {
+                return Err(invalid_catalog_line(
+                    path,
+                    line_number,
+                    "invalid source id, app or path",
+                ));
+            }
+            let pending_questions =
+                if columns == CURRENT_COLUMNS && SUPPORTED_APPS.contains(&app.as_str()) {
+                    QuestionTracker::decode(&catalog_token(
+                        &parts,
+                        20,
+                        None,
+                        path,
+                        line_number,
+                        "pending_questions",
+                    )?)
+                    .map_err(|error| invalid_catalog_line(path, line_number, &error))?
+                } else {
+                    // Older tools may have stored calls that cannot be resumed by this build.
+                    QuestionTracker::default()
+                };
             result.insert(
                 source_id.clone(),
                 SourceEntry {
@@ -2809,6 +2931,22 @@ fn load_source_catalog_paths(paths: &[PathBuf]) -> io::Result<BTreeMap<String, S
                     synced_at_ms,
                     last_cwd,
                     pending_questions,
+                    prefix_hash: catalog_u64(
+                        &parts,
+                        21,
+                        Some(0),
+                        path,
+                        line_number,
+                        "prefix_hash",
+                    )?,
+                    projection_bytes: catalog_u64(
+                        &parts,
+                        22,
+                        Some(0),
+                        path,
+                        line_number,
+                        "projection_bytes",
+                    )?,
                 },
             );
         }
@@ -2901,18 +3039,11 @@ fn can_append(old: &SourceEntry, new: &SourceEntry) -> bool {
         && (new.size > old.committed_byte_end || old.committed_byte_end < old.size)
 }
 
-/// Records checked at each end of a log that may have moved.
-const MOVE_CHECK_RECORDS: usize = 8;
-
-/// A log gone from its path and found at another keeps its source id, so the references to
-/// it still read: apps move logs (a session moved to a folder takes its transcript along).
-/// The new file must be the same log: the same agent, the same file name, and, at the bytes
-/// where the corpus read the old one's first and last records, records of the same length
-/// and time. A log that may only be unreadable is not taken for gone.
+/// A moved log keeps its source id only if its name, application and the entire
+/// previously indexed prefix agree. Do not mistake an unreadable path for a move.
 fn link_moved_logs(
     snapshot: &mut [SourceEntry],
     previous: &BTreeMap<String, SourceEntry>,
-    segments: &BTreeMap<String, Vec<PathBuf>>,
     keep_preview: bool,
 ) {
     let present = snapshot
@@ -2940,7 +3071,7 @@ fn link_moved_logs(
         let found = gone.iter().position(|old| {
             old.app == entry.app
                 && log_name(&old.path) == log_name(&entry.path)
-                && same_records(old, segments.get(&old.source_id), Path::new(&entry.path))
+                && same_records(old, Path::new(&entry.path))
         });
         if let Some(index) = found {
             let old = gone.swap_remove(index);
@@ -2959,109 +3090,33 @@ fn log_name(path: &str) -> Option<String> {
         .map(|name| name.to_string_lossy().to_lowercase())
 }
 
-/// Whether the log at `path` holds, where the corpus read `old`'s first and last records,
-/// complete records of the same length and time.
-fn same_records(old: &SourceEntry, segments: Option<&Vec<PathBuf>>, path: &Path) -> bool {
-    let Some(records) = segments.and_then(|files| projected_ends(old, files).ok()) else {
-        return false;
-    };
-    let Ok(mut log) = LogFile::open(path) else {
-        return false;
-    };
-    !records.is_empty()
-        && records.iter().all(|record| {
-            record_at(&mut log, record.byte_start, record.byte_len)
-                .is_some_and(|line| still_projected(record, &line))
-        })
+/// Read the previous prefix as a byte stream without reparsing its JSON.
+fn same_records(old: &SourceEntry, path: &Path) -> bool {
+    LogFile::open(path)
+        .and_then(|mut log| hash_prefix(&mut log, old.committed_byte_end))
+        .ok()
+        == Some(old.prefix_hash)
 }
 
-/// Whether `line`, the bytes a log holds where the corpus read `header`'s record, is still that
-/// record: one written at the same time (a record that never parsed has no time to compare). Logs
-/// are only appended to; this tells one rewritten in place.
+pub fn hash_prefix(log: &mut LogFile, len: u64) -> io::Result<u64> {
+    let mut input = log.take(len);
+    let mut hash = FNV_OFFSET;
+    let mut buffer = [0; 64 * 1024];
+    while input.limit() != 0 {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "log ended inside its indexed prefix",
+            ));
+        }
+        hash = extend_hash(hash, &buffer[..n]);
+    }
+    Ok(hash)
+}
+
 pub fn still_projected(header: &EventHeader, line: &[u8]) -> bool {
-    header.kind == EventKind::Invalid.as_str()
-        || parse_record(trim_newline(line), header.byte_start)
-            .ok()
-            .and_then(|fields| record_meta(&fields).timestamp)
-            .unwrap_or_default()
-            == header.timestamp
-}
-
-/// The headers of the first and last records the corpus holds for `old`, in log order.
-fn projected_ends(old: &SourceEntry, files: &[PathBuf]) -> io::Result<Vec<EventHeader>> {
-    let mut files = files
-        .iter()
-        .filter(|path| is_complete_corpus_file(path))
-        .cloned()
-        .collect::<Vec<_>>();
-    sort_corpus_files(&mut files);
-    let mut first = Vec::new();
-    let mut last = std::collections::VecDeque::new();
-    let mut header_line = Vec::new();
-    for path in files {
-        let mut reader = BufReader::with_capacity(IO_BUFFER_SIZE, File::open(&path)?);
-        loop {
-            header_line.clear();
-            if reader.read_until(b'\n', &mut header_line)? == 0 {
-                break;
-            }
-            let header = parse_event_header(&header_line)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            skip_corpus_body(&mut reader, header.body_len + 1)?;
-            if header.source_id != old.source_id {
-                continue;
-            }
-            if first.len() < MOVE_CHECK_RECORDS {
-                first.push(header);
-            } else {
-                if last.len() == MOVE_CHECK_RECORDS {
-                    last.pop_front();
-                }
-                last.push_back(header);
-            }
-        }
-    }
-    first.extend(last);
-    first.sort_by_key(|header| header.byte_start);
-    Ok(first)
-}
-
-/// The complete line at `byte_start`, `byte_len` bytes, when a line ends just before it; a
-/// line longer than a record can be is checked at its ends only.
-fn record_at(log: &mut LogFile, byte_start: u64, byte_len: u64) -> Option<Vec<u8>> {
-    let before = u64::from(byte_start > 0);
-    if byte_len == 0 {
-        return None;
-    }
-    if byte_len > MAX_RECORD_BYTES as u64 {
-        log.seek(SeekFrom::Start(byte_start - before)).ok()?;
-        let mut boundary = [0u8; 1];
-        if before == 1 {
-            log.read_exact(&mut boundary).ok()?;
-            if boundary[0] != b'\n' {
-                return None;
-            }
-        }
-        log.seek(SeekFrom::Start(byte_start + byte_len - 1)).ok()?;
-        log.read_exact(&mut boundary).ok()?;
-        return (boundary[0] == b'\n').then(Vec::new);
-    }
-    log.seek(SeekFrom::Start(byte_start - before)).ok()?;
-    let mut bytes = vec![0u8; (byte_len + before) as usize];
-    log.read_exact(&mut bytes).ok()?;
-    if before == 1 && bytes[0] != b'\n' {
-        return None;
-    }
-    let line = bytes.split_off(before as usize);
-    (line.last() == Some(&b'\n')).then_some(line)
-}
-
-fn trim_newline(line: &[u8]) -> &[u8] {
-    let mut end = line.len();
-    while end > 0 && matches!(line[end - 1], b'\n' | b'\r') {
-        end -= 1;
-    }
-    &line[..end]
+    line.len() as u64 == header.byte_len && fnv64(line) == header.raw_hash
 }
 
 fn same_file_identity(old: &SourceEntry, new: &SourceEntry) -> bool {
@@ -3169,7 +3224,7 @@ fn rebuild_output_name(segment_dir: &Path, source_id: &str, modified_ms: u64, en
         let name = format!("{}{}.corpus", prefix, suffix);
         let path = segment_dir.join(&name);
         let partial = path.with_extension("corpus.partial");
-        if !path.exists() && !partial.exists() {
+        if !path.exists() && !path.is_symlink() && !partial.exists() && !partial.is_symlink() {
             return name;
         }
         attempt = attempt.saturating_add(1);
@@ -3316,28 +3371,62 @@ fn remove_source_corpus_files_except(files: &[PathBuf], keep: &Path) -> io::Resu
     Ok(())
 }
 
-fn remove_corpus_files_not_in_catalog(
-    root: &Path,
-    catalog: &BTreeMap<String, SourceEntry>,
+fn valid_source_id(id: &str) -> bool {
+    id.split_once('-').is_some_and(|(app, suffix)| {
+        !app.is_empty()
+            && app.bytes().all(|b| b.is_ascii_alphanumeric())
+            && suffix.len() == 16
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Only remove files with an owned source id and a generated segment name.
+/// Orphans left after a failed first sync must also identify their source inside.
+fn validate_segments(
+    files: &[PathBuf],
+    id: &str,
+    registered: Option<&SourceEntry>,
+    recorded: &BTreeSet<(&str, &str)>,
 ) -> io::Result<()> {
-    if !root.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
+    for path in files {
+        let complete = path.with_extension("");
+        let candidate = if is_complete_corpus_file(path) {
+            path
+        } else {
+            &complete
+        };
         let name = path
             .file_name()
-            .and_then(|value| value.to_str())
+            .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let Some(base) = name
-            .strip_suffix(".corpus.partial")
-            .or_else(|| name.strip_suffix(".corpus"))
-        else {
-            continue;
-        };
-        let source_id = base.split("--").next().unwrap_or(base);
-        if !catalog.contains_key(source_id) {
-            fs::remove_file(path)?;
+        let recorded_segment = registered.is_some() && recorded.contains(&(id, name));
+        let empty_segment = registered.is_some_and(|entry| {
+            entry.committed_byte_end == 0
+                && entry.event_count == 0
+                && name.starts_with(&format!("{id}--rewrite-{}-0", entry.modified_ms))
+                && path.metadata().is_ok_and(|m| m.len() == 0)
+        });
+        let valid = valid_source_id(id)
+            && !path.is_symlink()
+            && corpus_source_range(candidate, 0).is_some()
+            && (recorded_segment || empty_segment || {
+                let mut first = String::new();
+                BufReader::new(File::open(path)?)
+                    .take(1024 * 1024)
+                    .read_line(&mut first)?;
+                first.starts_with("@ebira\tv=")
+                    && first
+                        .split('\t')
+                        .any(|f| f.strip_prefix("source_id=") == Some(id))
+            });
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot identify {} as an Ebira segment. Use a new empty --corpus directory",
+                    path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -3355,26 +3444,13 @@ fn source_input_covers_entry(inputs: &[String], entry: &SourceEntry) -> bool {
     })
 }
 
-/// Decides the origin of a whole source before its records are read: Claude subagent
-/// transcripts live under `subagents/`, and a Codex rollout opens with a session_meta record
-/// that names its parent thread or the `codex exec` originator.
+/// A Codex rollout opens with session metadata that identifies child and exec threads.
 fn source_origin(entry: &SourceEntry) -> SourceOrigin {
     origin_of(&entry.app, Path::new(&entry.path))
 }
 
 fn origin_of(app: &str, path: &Path) -> SourceOrigin {
     match app {
-        "claude" => {
-            if path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .contains("/subagents/")
-            {
-                SourceOrigin::ClaudeSubagent
-            } else {
-                SourceOrigin::ClaudeMain
-            }
-        }
         "codex" => codex_origin(path),
         _ => SourceOrigin::Generic,
     }
@@ -3419,42 +3495,38 @@ fn codex_origin(path: &Path) -> SourceOrigin {
     SourceOrigin::CodexThread
 }
 
-/// Which agent wrote a log: decided by the nearest `.codex` or `.claude` directory above it,
-/// else by its first records, so copies kept elsewhere (managed imports, logs from another
-/// computer) are still read as Claude Code or Codex transcripts. `None` while a log outside
-/// those directories has no complete record to tell by.
-fn source_app(path: &Path) -> Option<&'static str> {
-    let by_directory = path.ancestors().skip(1).find_map(|ancestor| {
-        match ancestor
-            .file_name()?
-            .to_str()?
-            .to_ascii_lowercase()
-            .as_str()
+/// Identify Codex logs by directory or their first records, including copies and imports.
+/// Wait for a complete line before assigning a source id to a log outside .codex.
+fn source_app(path: &Path) -> io::Result<Option<&'static str>> {
+    if path.ancestors().skip(1).any(|ancestor| {
+        ancestor
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".codex"))
+    }) {
+        return Ok(Some("codex"));
+    }
+    match first_line_complete(path) {
+        Ok(true) => Ok(Some(sniff_kind(path).unwrap_or("other"))),
+        Ok(false) => Ok(None),
+        // Let process_source report source_undecodable even when the first
+        // block failed, just as it does for a failure later in the stream.
+        Err(error)
+            if logfile::is_compressed(path) && error.kind() == io::ErrorKind::InvalidData =>
         {
-            ".codex" => Some("codex"),
-            ".claude" => Some("claude"),
-            _ => None,
+            Ok(Some("other"))
         }
-    });
-    if by_directory.is_some() {
-        return by_directory;
+        Err(error) => Err(error),
     }
-    if !first_line_complete(path) {
-        return None;
-    }
-    Some(sniff_kind(path).unwrap_or("other"))
 }
 
 /// Whether a log holds at least one complete record. A first line longer than any record can
 /// be is complete too: it is projected as an invalid record.
-pub fn first_line_complete(path: &Path) -> bool {
-    let Ok(log) = LogFile::open(path) else {
-        return false;
-    };
+fn first_line_complete(path: &Path) -> io::Result<bool> {
+    let log = LogFile::open(path)?;
     let mut reader = BufReader::new(log.take(MAX_RECORD_BYTES as u64 + 1));
     let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).is_ok()
-        && (line.last() == Some(&b'\n') || line.len() > MAX_RECORD_BYTES)
+    reader.read_until(b'\n', &mut line)?;
+    Ok(line.last() == Some(&b'\n') || line.len() > MAX_RECORD_BYTES)
 }
 
 const SNIFF_LINES: usize = 16;
@@ -3481,7 +3553,6 @@ fn sniff_kind(path: &Path) -> Option<&'static str> {
                 .find(|field| field.path == wanted)
                 .map(|field| field.value.as_str())
         };
-        let has = |wanted: &str| fields.iter().any(|field| field.path == wanted);
         let codex_item = matches!(
             value("/type"),
             Some("response_item" | "event_msg" | "turn_context" | "compacted")
@@ -3491,9 +3562,6 @@ fn sniff_kind(path: &Path) -> Option<&'static str> {
         if value("/type") == Some("session_meta") || codex_item {
             return Some("codex");
         }
-        if has("/sessionId") && has("/uuid") {
-            return Some("claude");
-        }
     }
     None
 }
@@ -3502,7 +3570,13 @@ fn collect_sources(inputs: &[String]) -> SourceCollection {
     let mut collection = SourceCollection::default();
     for input in inputs {
         let input_path = normalize_source_input(input);
-        collect_source_path(&input_path, Path::new(&input_path), true, &mut collection);
+        collect_source_path(
+            &input_path,
+            Path::new(&input_path),
+            true,
+            &mut collection,
+            &mut BTreeSet::new(),
+        );
     }
     collection.paths.sort();
     collection.paths.dedup();
@@ -3534,6 +3608,7 @@ fn collect_source_path(
     path: &Path,
     is_input: bool,
     collection: &mut SourceCollection,
+    visited: &mut BTreeSet<PathBuf>,
 ) {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -3553,7 +3628,15 @@ fn collect_source_path(
     };
     if metadata.is_file() {
         if logfile::is_log(path) {
-            collection.paths.push(path.to_path_buf());
+            // Resolve aliases before deduplication and before choosing between
+            // the plain and compressed versions of a single log.
+            match fs::canonicalize(path) {
+                Ok(canonical) => collection.paths.push(canonical),
+                Err(_) => {
+                    push_source_availability(collection, input_path, path, "unreadable");
+                    return;
+                }
+            }
             if is_input {
                 push_source_availability(collection, input_path, path, "present");
             }
@@ -3566,6 +3649,13 @@ fn collect_source_path(
         if is_input {
             push_source_availability(collection, input_path, path, "unsupported");
         }
+        return;
+    }
+    let Ok(directory) = fs::canonicalize(path) else {
+        push_source_availability(collection, input_path, path, "unreadable");
+        return;
+    };
+    if !visited.insert(directory) {
         return;
     }
     let entries = match fs::read_dir(path) {
@@ -3587,7 +3677,7 @@ fn collect_source_path(
     }
     children.sort();
     for child in children {
-        collect_source_path(input_path, &child, false, collection);
+        collect_source_path(input_path, &child, false, collection, visited);
     }
 }
 
@@ -3605,8 +3695,14 @@ fn push_source_availability(
     });
 }
 
+pub const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
 fn fnv64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
+    extend_hash(FNV_OFFSET, bytes)
+}
+
+/// A stable change detector for local files. It does not authenticate content.
+pub fn extend_hash(mut hash: u64, bytes: &[u8]) -> u64 {
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
@@ -3674,15 +3770,15 @@ mod tests {
     fn a_log_new_to_the_corpus_never_takes_the_id_another_log_holds() {
         // A log that moved from `first` to `second` and kept the id of the path it left.
         let moved = SourceEntry {
-            source_id: "claude-00000000000000aa".into(),
-            app: "claude".into(),
+            source_id: "codex-00000000000000aa".into(),
+            app: "codex".into(),
             path: "/logs/second/s.jsonl".into(),
             ..SourceEntry::default()
         };
         let known = std::collections::BTreeMap::from([(moved.source_id.clone(), moved.clone())]);
         let mut snapshot = vec![
             SourceEntry {
-                source_id: "claude-00000000000000bb".into(),
+                source_id: "codex-00000000000000bb".into(),
                 ..moved.clone()
             },
             // A log at the path it left, whose path gives it the moved log's id.
@@ -3694,7 +3790,7 @@ mod tests {
         super::settle_source_ids(&mut snapshot, &known);
         assert_eq!(snapshot[0].source_id, moved.source_id);
         assert_ne!(snapshot[1].source_id, moved.source_id);
-        assert!(snapshot[1].source_id.starts_with("claude-"));
+        assert!(snapshot[1].source_id.starts_with("codex-"));
 
         // Its compressed form, at the same path but for `.zst`, is the same log.
         let mut compressed = vec![SourceEntry {
